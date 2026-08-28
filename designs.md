@@ -23,7 +23,7 @@ Provider 등록 → Key 저장/연결 테스트 → 모델 목록 불러오기 �
 - 백엔드: FastAPI + uvicorn
 - 프론트엔드: 순수 HTML/CSS/JS SPA (Neo-Brutal 디자인 시스템)
 - 저장소: SQLite 로컬 파일
-- Secret 저장: OS keyring, DB에는 `secret_ref`만 저장
+- Secret 저장: 홈 폴더 앱 데이터의 로컬 암호화 저장소, DB에는 `secret_ref`만 저장
 - 지원 Provider: Gemini, OpenRouter, LM Studio
 - 캐릭터 시스템: VibeSmith 9섹션 동적 페르소나 + ZSTD 압축 상태 저장
 
@@ -378,7 +378,7 @@ Window
 
 - `LM Studio 토큰 제한 불명. 컨텍스트 8192, 출력 2048 기본값 사용 중.`
 - `스트림 실패. 사용자 메시지는 유지됨. Provider 상태 확인 후 재시도.`
-- `키링 사용 불가. API 키 저장 전에 시스템 SecretService 지원을 설치하세요.`
+- `API 키 저장소 오류. 앱 데이터 디렉토리의 secrets 폴더 상태와 권한을 확인하세요.`
 
 ### 9.8 토큰 예산 바
 
@@ -1101,7 +1101,7 @@ Vibe Fill UX 흐름 (v1.1.0 구현):
 ### 오류 상태
 
 - 스트림 실패: 사용자 메시지 유지, 입력창 위에 빨간 배너 표시, 확인 후 세션을 `active`로 복귀.
-- 키링 실패: Secret 패널에 빨간 배너 표시, 사용자가 페이지를 변경할 때까지 API 키 필드 내용 유지.
+- Secret 저장소 실패: Secret 패널에 빨간 배너 표시, 사용자가 페이지를 변경할 때까지 API 키 필드 내용 유지.
 - Capability 가져오기 실패: 오류 배너 표시, 이전 캐시 테이블을 오래됨으로 표시.
 - 저장 검증 실패: 첫 번째 유효하지 않은 필드에 포커스, 검증 패널에 모든 차단 오류 나열.
 
@@ -1242,7 +1242,7 @@ THEME = {
 
 - Provider 셋업은 유효하지 않은 전환을 사유가 있는 비활성 CTA로 표시한다.
 - API 키 필드는 원시 키를 가시적인 DB 바인딩 라벨에 쓰지 않는다.
-- ModelProfile은 `supported_parameters`의 미지원 파라미터를 숨긴다.
+- ModelProfile은 `supported_parameters`의 미지원 파라미터를 숨긴다. (v2 로드맵 이연 - 현재 v1 릴리즈는 자유 JSON 입력 fallback 및 API 검증 적용)
 - LM Studio 미확인 토큰 제한은 고정 기본값 경고를 표시한다.
 - 채팅 스트리밍은 세션이 `streaming` 상태일 때 중지를 노출한다.
 - 실패한 스트리밍은 오류 배너를 생성하고 사용자 메시지를 유지한다.
@@ -1257,7 +1257,7 @@ THEME = {
 |---|---|---|
 | Provider 메타데이터 형태 변경 | 파라미터 UI에 오래된 컨트롤 표시 가능 | capability 가져오기 타임스탬프와 원시 지원 파라미터 칩 표시 |
 | LM Studio 토큰 제한 불가 | 토큰 예산이 부정확할 수 있음 | 고정 기본값 8192/2048의 지속적 노란색 경고 |
-| 키링 백엔드 불가 | 사용자가 Gemini/OpenRouter 키를 저장할 수 없음 | 정확한 백엔드 요구사항이 있는 Secret 패널 오류 |
+| Secret 저장소 파일 손상 또는 권한 오류 | 사용자가 Gemini/OpenRouter 키를 저장할 수 없음 | 앱 데이터 디렉토리의 `secrets` 폴더 상태와 권한을 안내하는 Secret 패널 오류 |
 | 대용량 채팅 히스토리로 타임라인 느려짐 | UI가 무겁게 느껴질 수 있음 | 메시지 목록 가상화 또는 표시 메시지만 렌더링 |
 | 프롬프트 미리보기 24000자 도달 | Inspector가 느려질 수 있음 | 잘린 미리보기 배너 표시, 원본 스냅샷 접근 유지 |
 | 좁은 데스크톱 창 | 3컬럼 페이지가 비좁아짐 | 1120px 미만에서 컴팩트 레이아웃 규칙 사용 |
@@ -1308,3 +1308,165 @@ index.html
 2. **z-index 레이어**: 모달은 `document.body` 직속 + `z-index: 9999`로 최상위 레이어 보장
 3. **escapeHtml**: `providers.js`에 전역 정의, 모든 페이지에서 공유
 4. **API 에러 처리**: `apiGet/apiPost` 실패 시 `try/catch`로 사용자 친화적 에러 메시지 표시
+
+---
+
+## 18. v1.2.0 계획: Turn Result / Scene State Inspector
+
+> 상태: 구현 및 2026-08-28 multi-audit remediation 완료.
+
+### 18.0 보안·반응형 보강
+
+- WebSocket 연결 전 REST로 session-bound capability를 발급받고 `Sec-WebSocket-Protocol` handshake로 전달한다. URL/access log에는 capability를 넣지 않는다. server는 자체 Origin, loopback peer, capability, 32 KiB frame, 초당 4 frame을 검증한다.
+- Provider/LLM/DB 문자열은 `textContent` 또는 `escapeHtml`을 거친 뒤 표시한다. CSP는 self script/style과 local WebSocket만 허용한다.
+- `<=1023px`에서는 전역 내비게이션을 가로 스크롤형 상단 bar로, 채팅을 session list + conversation 단일 열로 바꾸고 우측 상태 패널을 숨긴다. 320px/768px/1440px Chrome headless screenshot으로 overflow를 검증한다.
+- 세션 선택 시 최신 50개 message만 렌더링한다. `이전 메시지 불러오기` CTA는 cursor page를 최대 50개씩 prepend하고 전체 message bubble을 500개로 제한한다. PromptSnapshot은 버튼 클릭 시 별도 endpoint에서 조회한다.
+- legacy oversized message는 query 단계에서 256 KiB preview로 제한하고 UI에 truncated 상태와 원문 byte 수를 표시한다. 한 page의 content 합계는 2 MiB를 넘지 않는다.
+- Provider model option은 `populateModelSelect()`의 DOM `option.value/textContent`로 생성해 attribute injection을 차단한다.
+
+### 18.1 핵심 경험
+
+사용자가 메시지를 보내면 AI 응답이 먼저 스트리밍되고, 완료 후 해당 턴에서 확정된 결과와 현재 장면 상태를 조회할 수 있다. Inspector는 디버그·신뢰 기능이며 사용자의 RP 흐름을 차단하지 않는다.
+
+### 18.2 전체 턴 화면 흐름
+
+```txt
+[사용자 입력]
+     │ Send
+     ▼
+[AI 응답 스트리밍........................]
+     │ 완료
+     ▼
+[assistant 메시지 버블]
+     ├─ [프롬프트 보기]
+     ├─ [턴 결과 보기] ─────────────┐
+     └─ 분석 상태 배지               │
+          분석 중 / 적용 / 변화 없음 / 실패
+                                    ▼
+┌─────────────────────────────────────────────────────────────┐
+│ Inspector                                                   │
+│ [Prompt] [Turn Result] [Scene State]                   [×]  │
+├─────────────────────────────────────────────────────────────┤
+│ 선택한 탭의 읽기 전용 내용                                  │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 18.3 레이아웃 구조
+
+기존 3컬럼 채팅 구조를 유지한다. 새 독립 페이지와 상시 패널은 만들지 않는다.
+
+```txt
+┌────────────┬────────────────────────────────┬───────────────┐
+│ 세션 목록   │ 대화                           │ 동적 상태      │
+│            │                                │ 관계/기억      │
+│            │ AI 메시지                      │               │
+│            │ [프롬프트 보기][턴 결과 보기]  │               │
+└────────────┴────────────────────────────────┴───────────────┘
+                              │
+                              ▼
+                   기존 Inspector 영역/모달 확장
+```
+
+### 18.4 CTA 정책
+
+| CTA/상태 | 활성 조건 | 동작 | 상태 변경 |
+|---|---|---|---|
+| `턴 결과 보기` | assistant message에 `message_id`가 있음 | `GET /api/messages/{id}/turn-result` 호출 후 Turn Result 탭 표시 | 없음 |
+| `Scene State` 탭 | 활성 세션이 있음 | `GET /api/sessions/{id}/scene-state` 호출 | 없음 |
+| 분석 중 배지 | assistant 저장 후 후처리 미완료 | 회색 spinner, 버튼 disabled | 없음 |
+| 적용 배지 | `analysis_status=applied` | 녹색 `장면 변경됨` 표시 | 없음 |
+| 변화 없음 배지 | `analysis_status=no_change` | 중립색 `상태 변화 없음` 표시 | 없음 |
+| 분석 실패 배지 | `analysis_status=failed` | 주황색 `응답은 저장됨 · 상태 미적용` 표시 | 없음 |
+| 닫기 `×` | Inspector 열림 | 기존 대화로 focus 복귀 | 없음 |
+
+v1.2.0에는 retry, patch 승인, 직접 수정, rollback CTA를 만들지 않는다.
+
+### 18.5 Turn Result 탭
+
+```txt
+┌─ 턴 결과 ────────────────────────────────────────────────┐
+│ 상태       ● 장면 변경됨                                  │
+│ 결과       scene_transition                               │
+│ 턴         #4                                             │
+│ 요약       사용자와 유나가 중앙역 대합실로 이동했다.      │
+│                                                           │
+│ 사용자 확정 행동                                          │
+│  • 중앙역 대합실로 들어감                                 │
+│ NPC 행동                                                  │
+│  • 유나가 막차 운행 중단 방송을 들음                      │
+│ 확정 사실                                                 │
+│  • 막차 운행이 중단됨                                     │
+│ 미해결 훅                                                 │
+│  • 귀가 방법을 정하지 못함                                │
+│                                                           │
+│ Scene Patch  revision 3 → 4                               │
+│  location: 비가 내리는 중앙역 대합실                      │
+│  + event: 막차 운행 중단 안내가 방송됨                    │
+│  + flag: last_train_suspended = true                      │
+└───────────────────────────────────────────────────────────┘
+```
+
+- 빈 배열 섹션은 숨긴다.
+- 내부 ID는 `.id-chip`으로 표시하되 기본 요약보다 낮은 시각적 우선순위를 둔다.
+- `analysis_error`는 실패 상태에서만 표시하고 최대 1000자를 그대로 출력하지 않는다. UI 표시 상한은 300자이며 전체 값은 개발자 JSON 토글에서 확인한다.
+- 모든 값은 `textContent` 또는 안전한 DOM 생성으로 렌더링한다. `innerHTML` 금지.
+
+### 18.6 Scene State 탭
+
+```txt
+┌─ 현재 장면 ───────────────────────────────────────────────┐
+│ 장소       비가 내리는 중앙역 대합실                      │
+│ 시간       늦은 저녁                                      │
+│ Revision   4 · Turn 4                                     │
+│                                                           │
+│ 등장인물   [유나]                                         │
+│ 상황       사용자와 유나가 막차를 기다리고 있다.          │
+│ 진행 사건                                                  │
+│  • 막차 운행 중단 안내가 방송됨                           │
+│ 플래그                                                     │
+│  last_train_suspended    true                              │
+└───────────────────────────────────────────────────────────┘
+```
+
+- location/time/summary가 빈 값이면 각각 `장소 미설정`, `시간 미설정`, `아직 확정된 장면 설명이 없습니다.`를 표시한다.
+- character ID는 현재 ChatProfile의 persona 이름으로 표시하고, 매핑 실패 시 ID를 그대로 표시한다.
+- flag는 key 오름차순, event와 character는 저장 순서로 표시한다.
+- Scene State 탭은 메시지 시점 snapshot이 아니라 **현재 세션 최신 상태**임을 상단에 명시한다.
+
+### 18.7 반응형 및 접근성
+
+- 폭 `>= 1024px`: 기존 Inspector 너비 사용, 3컬럼 유지
+- 폭 `600..1023px`: Inspector가 대화 컬럼 위 overlay로 표시
+- 폭 `< 600px`: viewport 폭 `100%`, 높이 `85vh`, 탭 헤더 sticky
+- 탭은 `role="tablist"`, 각 탭은 `role="tab"`, 패널은 `role="tabpanel"` 사용
+- 상태는 색상만으로 전달하지 않고 텍스트와 아이콘을 함께 표시
+- Inspector open 시 첫 활성 탭으로 focus 이동, close 시 원래 CTA로 focus 복귀
+- `Escape`로 닫기, 좌우 화살표로 탭 이동
+
+### 18.8 데이터 연결
+
+| UI | API/이벤트 | 소비 필드 |
+|---|---|---|
+| 분석 상태 배지 | WebSocket `done` | `turn_result_status`, `scene_revision` |
+| Turn Result 탭 | `GET /api/messages/{id}/turn-result` | `TurnResult` 전체 |
+| Scene State 탭 | `GET /api/sessions/{id}/scene-state` | `SceneStateResponse` 전체 |
+| Scene revision | 두 API | `expected_revision`, `revision` |
+
+### 18.9 디자인 토큰
+
+기존 `variables.css` 토큰만 사용하고 신규 색상 literal을 추가하지 않는다.
+
+| 상태 | 토큰 사용 |
+|---|---|
+| applied | 기존 success semantic color |
+| no_change | 기존 muted text/border |
+| failed | 기존 warning semantic color |
+| analyzing | 기존 secondary text + spinner |
+
+### 18.10 구현 주의사항
+
+1. streaming chunk마다 Scene API를 호출하지 않는다. `done` 이벤트 후 최대 1회만 호출한다.
+2. Turn Result 404는 대화 실패가 아니라 `분석 결과 없음` 상태로 처리한다.
+3. 실패 상태에서도 assistant content와 Prompt Inspector는 정상 유지한다.
+4. 현재 Scene State와 선택 메시지의 과거 Turn Result를 혼동하지 않도록 제목에 시점을 표시한다.
+5. 기존 Prompt Inspector 렌더러와 공용 escape/탭/focus 유틸을 재사용한다.

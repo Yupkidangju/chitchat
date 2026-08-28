@@ -6,7 +6,7 @@
 // - AI 생성 모달: 캐릭터 복수 선택 + 바이브 입력 + Provider/Model 선택 → 엔트리 자동 생성
 // - 엔트리 편집 모달: 제목, 키워드, 내용, 우선순위 필드 수정
 
-import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
 
 /**
  * 로어북 페이지를 렌더링한다.
@@ -150,7 +150,7 @@ async function showLoreEntries(lorebookId, bookName) {
     } else {
       html += entries.map(e => `
         <div class="entry-item">
-          <div><strong>${escapeHtml(e.title)}</strong> <span class="text-secondary">[${e.activation_keys.join(', ')}]</span></div>
+          <div><strong>${escapeHtml(e.title)}</strong> <span class="text-secondary">[${escapeHtml(e.activation_keys.join(', '))}]</span></div>
           <div class="text-secondary" style="font-size: 0.8rem; margin: 0.25rem 0;">${escapeHtml(e.content.substring(0, 120))}${e.content.length > 120 ? '...' : ''}</div>
           <div style="display: flex; gap: 0.5rem; margin-top: 0.25rem;">
             <button class="btn btn-sm" data-action="showLoreEntryEditModal" data-id="${e.id}">편집</button>
@@ -354,9 +354,7 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
     const modelSelect = document.getElementById('lore-vf-model');
     const updateModels = () => {
       const models = providerModels[provSelect.value] || [];
-      modelSelect.innerHTML = models.length === 0
-        ? '<option value="">모델 없음</option>'
-        : models.map(m => `<option value="${m.id}">${escapeHtml(m.name || m.id)}</option>`).join('');
+      populateModelSelect(modelSelect, models);
     };
     provSelect.addEventListener('change', updateModels);
     if (providers.length > 0) updateModels();
@@ -391,7 +389,7 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
               ${entries.map(e => `
                 <div style="padding: 0.5rem 0; border-bottom: 1px solid var(--border);">
                   <strong>${escapeHtml(e.title)}</strong>
-                  <span class="text-secondary"> [${e.activation_keys.join(', ')}]</span>
+                  <span class="text-secondary"> [${escapeHtml(e.activation_keys.join(', '))}]</span>
                   <div class="text-secondary" style="font-size: 0.8rem;">${escapeHtml(e.content.substring(0, 80))}...</div>
                 </div>
               `).join('')}
@@ -422,4 +420,3 @@ async function deleteLoreEntry(entryId, lorebookId, bookName) {
     await showLoreEntries(lorebookId, bookName);
   } catch (err) { showToast(`삭제 실패: ${err.message}`, 'error', 5000); }
 }
-

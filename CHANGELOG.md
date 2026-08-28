@@ -7,23 +7,69 @@
 
 ---
 
-## [미출시]
+## [Unreleased]
 
-### 수정됨 (v1.1.3: 9차 감사 Remediation — Vibe Fill 스키마 수정 + 문서 정합성)
+### 변경됨
 
+- **v1.2 감사 remediation 계약 동결**: AIPersona canonical ID, bounded Scene/Dynamic continuity, strict PromptOrder, total context budget, single-writer/CAS, durable failure, migration/delete 정책을 `spec.md` §19.2와 DD-32에 확정했다.
+- **v1.2 완료 주장 재검증**: 기존 완료 주장을 감사 중 일시 철회한 뒤 FIN-F001~FIN-F022를 `docs/audit/audit_report_5.md`에서 모두 Verified로 재판정했다.
+- **Turn 6 HOLD 재개방**: `docs/audit/audit_report_6.md`가 valid reorder, legacy blob identity, cancel durability, multi-connection causality, analyzer size, DOM attribute, history pagination 결함을 재현하여 Turn 5 PASS를 최신 판정에서 철회했다.
+- **Turn 7 remediation 완료**: exact commitment, analyzer hard cap, causal session queue, aggregate WebSocket rate, one-time capability, legacy blob preflight, DOM-safe model option, Provider kind 불변, cursor history/DOM 500을 구현하고 272 tests/build/runtime/Chrome으로 재검증했다.
+- **Turn 8 HOLD 재개방**: legacy 3 MiB first-row가 page 2 MiB cap을 우회하고 chat_messages hot path가 full scan/temp sort를 수행하는 문제를 최신 판정으로 채택했다.
+- **Turn 9 remediation 완료**: message당 256 KiB DB preview/page 2 MiB diagnostic cursor와 chat_messages composite indexes를 추가하고 100,000-message EXPLAIN/latency, 274 tests, build/packaged migration으로 검증했다.
+- **Turn 8 재감사 체크리스트 완전 보강**: legacy message를 2 MiB-1/정확히 2 MiB/2 MiB+1/100 MiB 및 page 첫/중간 위치에서 검증하고, 1천/1만/10만 메시지를 동일 규모의 다른 세션과 함께 실제 preview/recent/count query plan 및 100 ms gate로 검증했다. 전체 기준선은 280 tests다.
+- **canonical RP identity 통합**: Persona/Vibe Fill/ChatProfile/DynamicState를 AIPersona ID로 통일하고 9섹션 원문 JSON을 canonical row에 보존한다.
+- **bounded organic state**: active fact/hook, per-character DynamicState, strict PromptOrder, total context budget, 최근 64-message history와 bounded snapshot/blob을 다음 prompt에 연결한다.
+- **턴 무결성 복구**: session single-writer, 명시적 message linkage, Scene/Dynamic CAS, TurnResult idempotency, durable failure, 전체 session graph delete를 적용한다.
+
+### 보안
+
+- WebSocket Origin/frame/rate 경계, Provider URL egress 정책, bounded blob decode, safe DOM, secret/DB 보상 workflow를 v1.2 완료 조건에 추가했다.
+- WebSocket session capability와 CSP/security headers를 적용하고 320/768/1440px responsive layout을 검증했다.
+
+## [v1.2.0] - 2026-07-12
+
+### 추가됨 (v1.2.0 턴 결과 및 장면 상태 영속화 구현 완료)
+
+- **장면 상태 및 턴 결과 SQLite 스키마 추가**: `scene_states`와 `turn_results` 테이블을 SQLite DB에 정의하고 기존 세션들에 대해 1단계 장면 상태 데이터(ZSTD 압축 blob)를 backfill하는 alembic 마이그레이션 적용
+- **Pydantic 도메인 모델 및 패치 상태 전이 엔진**: `SceneState`, `SceneStatePatch`, `TurnResult` 도메인 Pydantic 모델을 정의하고, 공백/ status별 필수 필드/flags 교집합 검증 및 7단계 패치 상태 전이(`apply_patch`) 구현
+- **원자적 DB 트랜잭션 단위 구현**: `RepositoryRegistry.apply_post_turn_result` 메서드를 통해 TurnResult 저장, SceneState 갱신, DynamicState 및 Memory 동기화를 단일 트랜잭션 내에서 원자적으로 처리(실패 시 자동 rollback)
+- **통합 후처리 분석 서비스**: `PostTurnAnalyzer` 서비스를 구현하여 LLM 1회 호출로 장면 패치와 캐릭터 상태 변화를 단일 Structured JSON 결과로 통합 도출하고, 오류 발생 시 "failed" 상태로 fallback 처리하도록 연동
+- **REST API 엔드포인트 구현**: `GET /api/sessions/{session_id}/scene-state` 및 `GET /api/messages/{message_id}/turn-result` REST API 엔드포인트 구현
+- **프롬프트 조립에 최신 장면 상태 연동**: `PromptService.build_prompt` 에 `session_id` 인자를 추가하여 최신 장면 상태 데이터를 가져와 system_base 프롬프트 하단에 주입하도록 개선
+- **프론트엔드 Scene/Turn Inspector UI**: 채팅 우측 정보 패널에 '🎬 장면' 탭을 추가하여 실시간 장면 상태(장소, 시간, 등장 캐릭터, 이벤트, 플래그)를 렌더링하고, AI 메시지 하단에 '🔍 턴 결과' 버튼을 노출하여 턴 후처리 결과 팝업 Inspector를 시각화
+
+## [v1.1.3] - 2026-07-12
+
+### 수정됨 (9차 감사 Remediation — Vibe Fill 스키마 수정 + 문서 정합성)
+
+- **API Key 저장소 keyring 의존 제거 및 동시성 락 강화**: OS keyring/SecretService 의존성을 제거하고 `{app_data_dir}/secrets/secret_store.json` + `local_secret.key` 기반 로컬 암호화 저장소로 전환. DB에는 기존처럼 `secret_ref`만 저장하며, 마스터 패스워드 없는 자동 복호화 UX와 그 보안 한계를 문서화. 또한 read-modify-write 동시성 보호를 위해 스레드 및 파일 락(Lock)을 적용하여 다중 접근 시 데이터 무결성을 보장
+- **구버전 비밀키 진단 에러 안내**: OS keyring 의존 제거로 인해 기존 저장 데이터가 stale 상태가 되었을 때, 단순 API key 미인증 오류 대신 "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다."라는 구체적인 안내를 반환하도록 서비스 레이어에 에러 핸들러 및 명확한 진단 가이드 추가
+- **CORS 설정 단일화 및 격리 테스트**: CORS 허용 오리진을 `AppSettings` 단일 설정 상수로 추출하여 앱 구동과 Mock App CORS 회귀 테스트가 동일한 source of truth를 활용하도록 공유화
+- **DB 마이그레이션 순서 동기화**: 실제 SQLite 잠금 방지 체계에 맞게 `BUILD_GUIDE.md` 및 `spec.md`에서 부팅 순서를 `run_migrations(db_path)` 호출 후 engine 생성으로 전면 동기화
 - **Vibe Fill UI 스키마 일치**: `personas.js` Vibe Fill 모달에 Provider/Model 선택 UI 추가. 백엔드 `VibeFillRequest`가 요구하는 `provider_profile_id`, `model_id` 필수 필드를 전송하도록 수정 — 기존에는 422 에러 발생
 - **btn.onclick 프로퍼티 할당 제거**: `chat_composer.js` L68의 `btn.onclick = ...` → `btn.addEventListener('click', ...)` 전환 (spec §5.1.2 이벤트 바인딩 강제 규칙 준수)
 - **기본 테마 light 전환**: `user_preferences.py` 기본값을 `dark` → `light`로 변경. designs.md §디자인 금지 사항 "v0.1 BETA에서 다크 기본 테마 금지" 준수
 - **문서 정합성 명확화**: spec.md에 SC-06 capability UI 및 스트리밍 비활성화의 v1.0 구현 범위 주석 추가. audit_roadmap.md P10 검증 정규식 범위를 `frontend/js/**/*.js`로 확장
-- **SC-06 성공 기준 분리**: spec.md SC-06을 SC-06a(도메인 검증, v1 완료) + SC-06b(UI 동적 숨김, v2 연기)로 분리. audit_roadmap P6 체크포인트도 동일 반영. designs.md 구현 상태를 PySide6 → 웹 SPA 기준으로 갱신
+- **SC-06 성공 기준 분리**: spec.md SC-06을 SC-06a(도메인 검증, v1 완료) + SC-06b(UI 동적 숨김, v2 연기)로 분리. audit_roadmap P6 체크포인트도 동일 반영. designs.md 구현 상태를 PySide6 → 웹 SPA 기준으로 갱신. `implementation_summary.md`에도 이 상태를 동일하게 반영
 - **Vibe Fill 모델 필드명 수정**: `personas.js` ModelCacheResponse 필드 `m.id`/`m.name` → `m.model_id`/`m.display_name` (undefined 버그 수정)
 - **스트리밍 설정 UI 설명 현실화**: "한 번에 표시됩니다" → "v2에서 지원 예정 (현재 설정 저장만 가능)"
 
-### 수정됨 (v1.1.2: 6차 감사 Remediation — 인라인 이벤트 완전 제거)
+### 수정됨 (v1.1.2: 6차 감사 및 보안 강화 Remediation — CORS 제한 및 멈춤 해소, Pydantic 검증, 프론트엔드 Inspector 버그 수정, 인라인 이벤트 제거, e2e_acceptance 정교화)
 
+- **CORS 테스트 멈춤(Hang) 현상 극복 격리 Mock App 설계 (DBG-F004 / SEC-F001)**: FastAPI `TestClient(create_app())` 구동 시 lifespan 컨텍스트에서 발생하는 Secret 저장소 및 SQLite DB lock 멈춤(hang)을 원천 배제하기 위해, 실제 앱과 100% 동일한 `CORSMiddleware` 설정만을 장착한 Minimal Mock FastAPI 앱을 사용하여 회귀 테스트(`tests/test_cors.py`)를 격리 구현함. 이를 통해 0.1초대 초고속 검증 및 CI 환경에서의 멈춤 없는 100% 테스트 재현성을 보장함.
+- **e2e_acceptance 내 모호한 UI 숨김 주석 및 클래스명 정교화 (IMP-F001)**: `tests/test_e2e_acceptance.py` 내의 `TestSC06_ParameterHiding` 클래스명과 한국어 주석에 남아있던 "UI 숨김" 등 v2 이연 명세와의 모순을 해결하기 위해, 도메인 capability 스펙 준수를 단언하는 `TestSC06_DomainCapability` 및 도메인 모델 매개변수 정합성 검증 주석으로 명확히 정교화함.
+- **CORS allowlist 차단 및 허용 검증 자동 테스트 수립 (SEC-F001)**: FastAPI `TestClient` 기반 통합 회귀 테스트 파일(`tests/test_cors.py`)을 신규 도입하여 허용된 로컬 Origin의 CORS Preflight OPTIONS 및 일반 API 요청 허용과 비허용 외부 Origin(`http://evil.example.com`)의 요청 차단을 자동 단언 및 검증함.
+- **ModelProfile settings_json Unknown Key 차단 강건화 (DBG-F001)**: `ModelGenerationSettings` 클래스에 Pydantic의 `model_config = ConfigDict(extra="forbid")` 설정을 적용하여 8대 표준 파라미터 외의 알 수 없는 임의의 키 유입 시 API 레이어에서 422 Unprocessable Entity로 강력히 거부하고 차단함.
+- **spec.md 및 designs.md UI 숨김 현재형 모순 해결 (IMP-F001)**: SC-06b 미지원 파라미터 숨김 기능의 v2 이연 결정에 맞추어, `spec.md:904` 및 `designs.md:1245` UI 인수 검증 내의 현재형 요구사항 문구를 "v2 로드맵 이연"으로 완벽히 보강 및 동기화함.
+- **CORS 자체 Origin Allowlist 제한 (SEC-F001)**: `app.py`에서 무인증 로컬 API의 외부 CSRF 공격 차단을 위해 CORS allow_origins를 자체 로컬 Origin인 `["http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1", "http://localhost"]`로 강력히 격리 및 제한
+- **Model Profile JSON Validation 추가 (DBG-F001)**: `profiles.py`에서 모델 프로필 생성/수정 시 `settings_json` 필드에 대해 Pydantic `@field_validator`를 도입하여 JSON 유효성 검사 및 `ModelGenerationSettings` 스키마 검증을 강제하고 실패 시 422 Unprocessable Entity 반환
+- **Prompt Inspector currentSessionId 참조 오류 해결**: `chat_composer.js` 내 `showPromptSnapshot` 함수 호출 시 활성 세션 ID가 없을 경우 발생하는 ReferenceError를 `getState('currentSessionId')` 예외 검사 및 `showToast` 토스트 안내 후 조기 반환(`return`) 구조로 해결
+- **성공 기준 단일화 (XPF-F001)**: SC-06b(미지원 파라미터 UI 동적 숨김) 기능에 대해 백엔드 스키마 유효성 검사 및 v2 로드맵 이연 결정을 공식 채택하여 `spec.md`, `README.md` 등 모든 전역 문서 간 표기 정합성 단일화
 - **onclick 인라인 핸들러 완전 제거**: `lorebooks.js`(L156), `worldbooks.js`(L156)에 잔존하던 `onclick='showLoreEntryEditModal(${JSON.stringify(e)...})'` 안티 패턴을 `data-action` + 이벤트 위임으로 전환. ES6 모듈 스코프 격리 100% 달성
-- **빈 window 브릿지 주석 정리**: 6개 페이지 모듈(chat_profiles, lorebooks, worldbooks, personas, providers, models) 하단의 `// [v1.1.1] window 브릿지` 비활성 주석 잔해 삭제
+- **빈 window 브릿지 주석 정리**: 6개 페이지 모듈(chat_profiles, lorebooks, worldbooks, personas, providers, models) 하단의 `// [v1.1.2] window 브릿지` 비활성 주석 잔해 삭제
 - **개별 엔트리 조회 API 추가**: `GET /lorebooks/entries/{entry_id}`, `GET /worldbooks/entries/{entry_id}` 엔드포인트 신설 — 이벤트 위임에서 entry ID만으로 편집 모달 데이터를 가져오기 위해 필요
+
 
 ### 수정됨 (v1.1.1: 구현 감사 Remediation)
 
@@ -36,7 +82,7 @@
 - **wheel 제약 문서화**: BUILD_GUIDE에 wheel 배포 제약 사항(frontend/alembic 미포함) 명시
 - **모달 DOM 메모리 누수 수정**: `chat_session.js` 취소/완료 시 `display='none'` → `.remove()`로 DOM 완전 제거
 - **VibeFill 연쇄 방어 로직**: `build_world_prompt()`에서 prev_titles를 최대 30개 클램핑 + 특수문자 제거
-- **Keyring Fallback UI 안내**: `providers.py`에서 `KeyStoreError`를 422 + 설치 안내 메시지로 변환
+- **Secret 저장소 오류 UI 안내**: `providers.py`에서 `KeyStoreError`를 422 + 저장소 점검 안내 메시지로 변환
 - **DI 완전 적용**: `api/dependencies.py` 신설 + 모든 라우터(chat/providers/profiles/personas/settings) 및 **WebSocket 엔드포인트**에서 `request.app.state`/`websocket.app.state` 직접 접근 전면 제거, `Depends()` 기반 서비스 주입으로 전환
 - **에러 표시 UX 전면 일원화**: 전체 프론트엔드 14개소의 `innerHTML` 인라인 에러(`var(--danger)` 스타일) → `showToast()` + 빈 상태 메시지로 통일 (chat_session, lorebooks, worldbooks, personas, providers, models, chat_profiles, settings, chat_composer, prompt_order)
 - **WebSocket 좀비 Task 방어**: `chat_websocket` 핸들러에 `finally` 블록 추가 — 클라이언트 강제 종료 시에도 streaming_task를 확실히 취소
@@ -382,9 +428,9 @@
 - `src/chitchat/db/models.py`: ORM 모델 12개 테이블 정의
 - `src/chitchat/db/repositories.py`: Repository 패턴 12종 + RepositoryRegistry
 - `src/chitchat/db/migrations.py`: 프로그래밍 방식 Alembic 마이그레이션 실행
-- `src/chitchat/secrets/key_store.py`: OS keyring 래퍼 (set/get/delete)
+- `src/chitchat/secrets/key_store.py`: 로컬 암호화 Secret 저장소 (set/get/delete)
 - `alembic/versions/792a*_initial_schema.py`: 첫 마이그레이션 (12 테이블)
-- P1 테스트 58개: 프로필 검증, 키링 정책, Repository CRUD
+- P1 테스트 58개: 프로필 검증, Secret 저장 정책, Repository CRUD
 
 ### 추가됨 (P2: Provider 레이어)
 

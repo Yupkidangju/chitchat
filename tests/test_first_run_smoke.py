@@ -140,13 +140,13 @@ class TestFirstRunSmoke:
 
         # === 6단계: ChatProfile 생성 ===
         prompt_order = json.dumps([
-            {"kind": "system_base", "enabled": True},
-            {"kind": "user_persona", "enabled": True},
-            {"kind": "ai_persona", "enabled": True},
-            {"kind": "worldbook", "enabled": True},
-            {"kind": "lorebook", "enabled": True},
-            {"kind": "chat_history", "enabled": True},
-            {"kind": "current_input", "enabled": True},
+            {"kind": "system_base", "enabled": True, "order_index": 0},
+            {"kind": "user_persona", "enabled": True, "order_index": 10},
+            {"kind": "ai_persona", "enabled": True, "order_index": 20},
+            {"kind": "worldbook", "enabled": True, "order_index": 30},
+            {"kind": "lorebook", "enabled": True, "order_index": 40},
+            {"kind": "chat_history", "enabled": True, "order_index": 50},
+            {"kind": "current_input", "enabled": True, "order_index": 60},
         ])
         cp = prof_svc.save_chat_profile(
             name="기본 채팅 프로필",

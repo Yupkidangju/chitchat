@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "turn": 1,
+  "project_root": "/mnt/Projects_SSD/python/chitchat",
+  "directory": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1",
+  "source_reports": [
+    "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_01_organic_contract.md",
+    "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_02_context_lifecycle.md",
+    "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_03_runtime_integrity.md",
+    "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_04_security_resilience.md"
+  ],
+  "final_report": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/final_audit_report_1.md",
+  "created_at_utc": "2026-08-28T08:50:56.209939+00:00"
+}

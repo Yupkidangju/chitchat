@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -95,6 +97,28 @@ class TestGeminiConnection:
 
         assert health.ok is False
         assert "Network error" in health.message
+
+    @pytest.mark.asyncio
+    async def test_blocking_sdk_call_does_not_block_event_loop(
+        self,
+        gemini_profile: ProviderProfileData,
+    ) -> None:
+        provider = GeminiProvider()
+        mock_client = MagicMock()
+
+        def blocking_list() -> list[object]:
+            time.sleep(0.1)
+            return []
+
+        mock_client.models.list.side_effect = blocking_list
+        with patch.object(provider, "_create_client", return_value=mock_client):
+            task = asyncio.create_task(
+                provider.validate_connection(gemini_profile, api_key="fake-key"),
+            )
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            health = await task
+        assert health.ok is True
 
 
 class TestOpenRouterConnection:

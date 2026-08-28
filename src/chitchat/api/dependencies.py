@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.services.chat_service import ChatService
@@ -19,36 +19,36 @@ from chitchat.services.provider_service import ProviderService
 from chitchat.services.vibe_fill_service import VibeFillService
 
 
-def get_repos(request: Request) -> RepositoryRegistry:
+def get_repos(connection: HTTPConnection) -> RepositoryRegistry:
     """RepositoryRegistry를 주입한다."""
-    return request.app.state.repos  # type: ignore[no-any-return]
+    return connection.app.state.repos  # type: ignore[no-any-return]
 
 
-def get_provider_service(request: Request) -> ProviderService:
+def get_provider_service(connection: HTTPConnection) -> ProviderService:
     """ProviderService를 주입한다."""
-    return request.app.state.provider_service  # type: ignore[no-any-return]
+    return connection.app.state.provider_service  # type: ignore[no-any-return]
 
 
-def get_chat_service(request: Request) -> ChatService:
+def get_chat_service(connection: HTTPConnection) -> ChatService:
     """ChatService를 주입한다."""
-    return request.app.state.chat_service  # type: ignore[no-any-return]
+    return connection.app.state.chat_service  # type: ignore[no-any-return]
 
 
-def get_vibe_fill_service(request: Request) -> VibeFillService:
+def get_vibe_fill_service(connection: HTTPConnection) -> VibeFillService:
     """VibeFillService를 주입한다."""
-    return request.app.state.vibe_fill_service  # type: ignore[no-any-return]
+    return connection.app.state.vibe_fill_service  # type: ignore[no-any-return]
 
 
-def get_dynamic_state_engine(request: Request) -> DynamicStateEngine:
+def get_dynamic_state_engine(connection: HTTPConnection) -> DynamicStateEngine:
     """DynamicStateEngine을 주입한다."""
-    return request.app.state.dynamic_state_engine  # type: ignore[no-any-return]
+    return connection.app.state.dynamic_state_engine  # type: ignore[no-any-return]
 
 
-def get_profile_service(request: Request) -> ProfileService:
+def get_profile_service(connection: HTTPConnection) -> ProfileService:
     """ProfileService를 주입한다."""
-    return request.app.state.profile_service  # type: ignore[no-any-return]
+    return connection.app.state.profile_service  # type: ignore[no-any-return]
 
 
-def get_app_data_dir(request: Request) -> Any:
+def get_app_data_dir(connection: HTTPConnection) -> Any:
     """앱 데이터 디렉토리 경로를 주입한다."""
-    return request.app.state.app_data_dir
+    return connection.app.state.app_data_dir

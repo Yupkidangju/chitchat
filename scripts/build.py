@@ -43,6 +43,8 @@ DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output"
 SPEC_FILE = PROJECT_ROOT / "chitchat.spec"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 BUILD_DIR = PROJECT_ROOT / "build"
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+from chitchat import __version__ as APP_VERSION  # noqa: E402
 
 # 플랫폼별 실행 파일 이름
 EXE_NAME = "chitchat.exe" if platform.system() == "Windows" else "chitchat"
@@ -541,7 +543,7 @@ def verify_artifacts(out_dir: Path) -> dict[str, str | int | bool]:
 def create_zip_package(out_dir: Path) -> Path | None:
     """빌드 산출물을 ZIP으로 패키징한다.
 
-    파일명 형식: chitchat-v1.0.0-{os}-{arch}.zip
+    파일명 형식: chitchat-v{version}-{os}-{arch}.zip
     """
     target_dir = out_dir / "chitchat"
     if not target_dir.exists():
@@ -549,7 +551,7 @@ def create_zip_package(out_dir: Path) -> Path | None:
 
     os_name = platform.system().lower()
     arch = platform.machine().lower()
-    zip_name = f"chitchat-v1.0.0-{os_name}-{arch}.zip"
+    zip_name = f"chitchat-v{APP_VERSION}-{os_name}-{arch}.zip"
     zip_path = out_dir / zip_name
 
     print(f"\n  📦 ZIP 패키징 중: {zip_name}")
@@ -572,7 +574,7 @@ def main() -> None:
     ensure_venv()
 
     parser = argparse.ArgumentParser(
-        description="Chitchat v1.0.0 빌드 스크립트 — FastAPI + Uvicorn + PyInstaller",
+        description=f"Chitchat v{APP_VERSION} 빌드 스크립트 — FastAPI + Uvicorn + PyInstaller",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 예제:
@@ -610,7 +612,7 @@ def main() -> None:
     pinfo = get_platform_info()
     print()
     print(f"  {_bold('╔══════════════════════════════════════════════════╗')}")
-    print(f"  {_bold('║')}  💬 Chitchat v1.0.0 빌드 스크립트              {_bold('║')}")
+    print(f"  {_bold('║')}  💬 Chitchat v{APP_VERSION} 빌드 스크립트              {_bold('║')}")
     print(f"  {_bold('║')}  FastAPI + Uvicorn + Vanilla JS SPA            {_bold('║')}")
     print(f"  {_bold('╚══════════════════════════════════════════════════╝')}")
     print()

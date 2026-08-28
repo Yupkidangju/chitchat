@@ -58,137 +58,111 @@ def assemble_prompt(
     Returns:
         조립 완료된 AssembledPrompt.
     """
-    result = AssembledPrompt(budget_tokens=context_budget)
+    if len(current_input.encode("utf-8")) > 32 * 1024:
+        raise ValueError("현재 입력은 UTF-8 32 KiB를 초과할 수 없습니다.")
+    # 오래된 프로필의 output 값이 context보다 큰 경우에도 input 절반은 보존한다.
+    output_reserve = min(max_output_tokens, max(1, context_budget // 2))
+    available = context_budget - output_reserve
 
-    # 출력 토큰을 예산에서 차감
-    available = context_budget - max_output_tokens
-    if available <= 0:
-        available = context_budget // 2
-
-    # 고정 블록을 먼저 수집 (히스토리 제외)
-    fixed_blocks: list[PromptBlock] = []
-    include_history = False
-
+    allowed = {"system_base", "user_persona", "ai_persona", "worldbook", "lorebook", "chat_history", "current_input"}
+    normalized: list[tuple[str, bool]] = []
+    seen: set[str] = set()
     for kind, enabled in prompt_order:
-        if not enabled:
+        if kind not in allowed:
+            raise ValueError(f"지원하지 않는 PromptBlockKind입니다: {kind}")
+        if kind in seen:
+            raise ValueError(f"중복 PromptBlockKind입니다: {kind}")
+        seen.add(kind)
+        normalized.append((kind, enabled))
+    for required in ("system_base", "current_input"):
+        if required not in seen:
+            normalized.append((required, True))
+        elif not next(enabled for kind, enabled in normalized if kind == required):
+            raise ValueError(f"필수 block은 비활성화할 수 없습니다: {required}")
+
+    candidates: dict[str, list[PromptBlock]] = {
+        "system_base": [PromptBlock.create("system_base", system_base)],
+        "user_persona": [PromptBlock.create("user_persona", user_persona_text)] if user_persona_text else [],
+        "ai_persona": [PromptBlock.create("ai_persona", ai_persona_text)] if ai_persona_text else [],
+        "worldbook": worldbook_blocks,
+        "lorebook": lorebook_blocks,
+        "current_input": [PromptBlock.create("current_input", current_input)],
+    }
+    if dynamic_state_text:
+        candidates["ai_persona"].append(PromptBlock.create("ai_persona", dynamic_state_text))
+
+    required_tokens = sum(
+        block.token_estimate
+        for required_kind in ("system_base", "current_input")
+        for block in candidates[required_kind]
+    )
+    if required_tokens > available:
+        raise ValueError("필수 system/current input이 total context budget을 초과합니다.")
+
+    selected: dict[str, list[PromptBlock]] = {kind: [] for kind in allowed}
+    selected["system_base"] = candidates["system_base"]
+    selected["current_input"] = candidates["current_input"]
+    used_tokens = required_tokens
+    for block_kind, enabled in normalized:
+        if not enabled or block_kind in {"system_base", "current_input", "chat_history"}:
             continue
-        if kind == "system_base":
-            fixed_blocks.append(PromptBlock.create("system_base", system_base))
-        elif kind == "user_persona" and user_persona_text:
-            fixed_blocks.append(PromptBlock.create("user_persona", user_persona_text))
-        elif kind == "ai_persona" and ai_persona_text:
-            fixed_blocks.append(PromptBlock.create("ai_persona", ai_persona_text))
-            # [v1.0.0] 동적 상태 블록을 ai_persona 뒤에 주입
-            if dynamic_state_text:
-                fixed_blocks.append(PromptBlock.create("ai_persona", dynamic_state_text))
-        elif kind == "worldbook":
-            fixed_blocks.extend(worldbook_blocks)
-        elif kind == "lorebook":
-            fixed_blocks.extend(lorebook_blocks)
-        elif kind == "chat_history":
-            include_history = True
-        elif kind == "current_input":
-            fixed_blocks.append(PromptBlock.create("current_input", current_input))
+        for block in candidates.get(block_kind, []):
+            if used_tokens + block.token_estimate <= available:
+                selected[block_kind].append(block)
+                used_tokens += block.token_estimate
 
-    # 고정 블록 토큰 합산
-    fixed_tokens = sum(b.token_estimate for b in fixed_blocks)
-
-    # 히스토리에 남은 예산 계산
-    history_budget = available - fixed_tokens
-    history_blocks: list[PromptBlock] = []
-    truncated = 0
-    # [v0.1.4] 잘린 메시지 인덱스 추적 (spec §12.6 truncated_history_message_ids)
-    # history_budget <= 0 경로에서도 UnboundLocalError 방지를 위해 상위 스코프에서 초기화
-    included_indices: set[int] = set()
-
-    if include_history and history_budget > 0:
-        # 최신 메시지부터 역순으로 삽입 (spec.md §12.3)
-        budget_left = history_budget
+    include_history = any(kind == "chat_history" and enabled for kind, enabled in normalized)
+    included_indices: list[int] = []
+    if include_history:
         for idx in range(len(history_messages) - 1, -1, -1):
-            role, content = history_messages[idx]
-            tokens = estimate_tokens(content)
-            if budget_left - tokens < 0:
-                truncated += 1
-                continue
-            history_blocks.insert(0, PromptBlock(
-                kind="chat_history", content=content, token_estimate=tokens,
-            ))
-            included_indices.add(idx)
-            budget_left -= tokens
-        truncated = len(history_messages) - len(history_blocks)
-    elif include_history and history_messages:
-        # [v0.1.4] 예산 소진으로 히스토리 전체가 잘린 경우 — truncated_count 정합성 보장
-        truncated = len(history_messages)
+            tokens = estimate_tokens(history_messages[idx][1])
+            if used_tokens + tokens > available:
+                break
+            included_indices.insert(0, idx)
+            used_tokens += tokens
+    history_blocks = [
+        PromptBlock(kind="chat_history", content=history_messages[idx][1], token_estimate=estimate_tokens(history_messages[idx][1]))
+        for idx in included_indices
+    ]
 
-    # 최종 블록 리스트 조립: prompt_order 순서를 따른다
     all_blocks: list[PromptBlock] = []
-    for kind, enabled in prompt_order:
+    for block_kind, enabled in normalized:
         if not enabled:
             continue
-        if kind == "chat_history":
-            all_blocks.extend(history_blocks)
-        elif kind == "lorebook":
-            all_blocks.extend(lorebook_blocks)
-        elif kind == "worldbook":
-            all_blocks.extend(worldbook_blocks)
-        else:
-            # 해당 kind의 고정 블록을 찾아 삽입
-            for fb in fixed_blocks:
-                if fb.kind == kind:
-                    all_blocks.append(fb)
+        all_blocks.extend(
+            history_blocks if block_kind == "chat_history" else selected.get(block_kind, [])
+        )
 
-    # 메시지 배열 생성: system 블록들은 system role로 결합, history/input은 원래 역할
-    system_parts: list[str] = []
+    system_parts = [
+        block.content for block in all_blocks
+        if block.kind in ("system_base", "user_persona", "ai_persona", "worldbook", "lorebook")
+    ]
     messages: list[MessageSlot] = []
-
-    # 히스토리 블록 → 원본 메시지 인덱스 매핑 (content 동일성 대신 인덱스 기반)
-    history_index = 0
-    history_block_roles: dict[int, str] = {}
-    for idx, hb in enumerate(history_blocks):
-        # history_blocks는 history_messages의 부분 집합이며 순서 보존됨
-        while history_index < len(history_messages):
-            role, content = history_messages[history_index]
-            history_index += 1
-            if content == hb.content:
-                history_block_roles[idx] = role
-                break
-
-    hb_counter = 0
-    for block in all_blocks:
-        if block.kind in ("system_base", "user_persona", "ai_persona", "worldbook", "lorebook"):
-            system_parts.append(block.content)
-        elif block.kind == "chat_history":
-            role = history_block_roles.get(hb_counter, "user")
-            messages.append(MessageSlot(role=role, content=block.content))  # type: ignore[arg-type]
-            hb_counter += 1
-        elif block.kind == "current_input":
-            # system parts를 먼저 system 메시지로 추가
-            if system_parts:
-                messages.insert(0, MessageSlot(role="system", content="\n\n".join(system_parts)))
-                system_parts = []
-            messages.append(MessageSlot(role="user", content=block.content))
-
-    # system_parts가 남아 있으면 맨 앞에 추가
     if system_parts:
-        messages.insert(0, MessageSlot(role="system", content="\n\n".join(system_parts)))
+        messages.append(MessageSlot(role="system", content="\n\n".join(system_parts)))
+    for idx in included_indices:
+        role, content = history_messages[idx]
+        messages.append(MessageSlot(role=role, content=content))  # type: ignore[arg-type]
+    messages.append(MessageSlot(role="user", content=current_input))
 
-    result.blocks = all_blocks
-    result.messages = messages
-    result.total_tokens = sum(b.token_estimate for b in all_blocks)
-    result.history_count = len(history_blocks)
-    result.truncated_count = truncated
-
-    # [v0.1.4] spec §12.6: 잘린 히스토리 메시지 ID 수집
+    result = AssembledPrompt(
+        blocks=all_blocks,
+        messages=messages,
+        total_tokens=sum(block.token_estimate for block in all_blocks),
+        history_count=len(included_indices),
+        truncated_count=len(history_messages) - len(included_indices),
+        budget_tokens=context_budget,
+    )
     if history_message_ids and include_history:
         result.truncated_history_message_ids = [
-            history_message_ids[i] for i in range(len(history_messages))
-            if i not in included_indices
-        ]
-    # included_indices가 정의되지 않은 경우 (히스토리 비활성) 빈 리스트 유지
+            history_message_ids[index]
+            for index in range(min(len(history_message_ids), len(history_messages)))
+            if index not in set(included_indices)
+        ][-64:]
 
     logger.info(
         "프롬프트 조립 완료: %d 블록, %d 토큰, 히스토리 %d/%d",
         len(all_blocks), result.total_tokens, result.history_count,
-        result.history_count + truncated,
+        result.history_count + result.truncated_count,
     )
     return result

@@ -29,6 +29,7 @@ from chitchat.providers.base import (
     ProviderStreamError,
 )
 from chitchat.providers.capability_mapper import map_openrouter_model
+from chitchat.security.provider_urls import validate_provider_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ class OpenRouterProvider:
 
     def _get_base_url(self, profile: ProviderProfileData) -> str:
         """Provider 프로필에서 base_url을 결정한다."""
-        return profile.base_url or _DEFAULT_BASE_URL
+        return validate_provider_base_url("openrouter", profile.base_url) or _DEFAULT_BASE_URL
 
     def _get_headers(self, api_key: str) -> dict[str, str]:
         """API 요청 헤더를 생성한다."""
@@ -76,7 +77,9 @@ class OpenRouterProvider:
         base_url = self._get_base_url(profile)
         start = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=profile.timeout_seconds, follow_redirects=False,
+            ) as client:
                 resp = await client.get(
                     f"{base_url}/models",
                     headers=self._get_headers(api_key),
@@ -121,7 +124,9 @@ class OpenRouterProvider:
 
         base_url = self._get_base_url(profile)
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=profile.timeout_seconds, follow_redirects=False,
+            ) as client:
                 resp = await client.get(
                     f"{base_url}/models",
                     headers=self._get_headers(api_key),
@@ -205,7 +210,9 @@ class OpenRouterProvider:
             body["stop"] = settings.stop
 
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=profile.timeout_seconds, follow_redirects=False,
+            ) as client:
                 async with client.stream(
                     "POST",
                     f"{base_url}/chat/completions",

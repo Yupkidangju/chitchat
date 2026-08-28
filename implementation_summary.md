@@ -2,8 +2,8 @@
 
 ## 문서 메타
 
-- 문서 버전: `v1.0.0`
-- 상위 문서: `spec.md v1.0`
+- 문서 버전: `v1.1.3`
+- 상위 문서: `spec.md v1.1.3`
 - 목적: 구현자가 이 문서를 읽고 첫 코드를 열었을 때, 어디서 시작하고 어떤 순서로 무엇을 만들지 바로 판단할 수 있어야 한다.
 
 ---
@@ -43,7 +43,7 @@ SIGINT / SIGTERM
 | Database | db/ | SQLAlchemy ORM 모델, Repository CRUD, Alembic 마이그레이션 | SQLAlchemy, Alembic |
 | Domain | domain/ | 타입 계약, ID 생성, 프롬프트 조립, VibeSmith 페르소나, 동적 상태 | pydantic |
 | Providers | providers/ | ChatProvider Protocol 구현 3종, CapabilityMapper | httpx, google-genai |
-| Secrets | secrets/ | OS keyring 래퍼, secret_ref 기반 CRUD | keyring |
+| Secrets | secrets/ | 로컬 암호화 저장소, secret_ref 기반 CRUD | cryptography |
 | Services | services/ | 유스케이스 오케스트레이션: Chat, VibeFill, DynamicState, Prompt | repositories, domain |
 | API | api/ | FastAPI 라우터, WebSocket 스트리밍, REST CRUD | FastAPI, services |
 | Frontend | frontend/ | HTML/CSS/JS SPA, Neo-Brutal 디자인, WebSocket 클라이언트 | Vanilla JS |
@@ -138,7 +138,7 @@ class BaseRepository(Generic[T]):
 
 | 파일 | 책임 |
 |---|---|
-| `key_store.py` | `KeyStore`: keyring get/set/delete, service name = `chitchat:{provider_profile_id}` |
+| `key_store.py` | `KeyStore`: 로컬 암호화 저장소 get/set/delete, secret_ref = `chitchat:{provider_profile_id}` |
 
 ### 4.6 services/
 
@@ -180,7 +180,7 @@ class BaseRepository(Generic[T]):
 | `test_lorebook_matcher.py` | 키워드 매칭, 대소문자 무시, 우선순위, 토큰 예산 |
 | `test_provider_capability_mapper.py` | Gemini/OpenRouter/LMStudio raw → ModelCapability 변환 |
 | `test_profile_validation.py` | Pydantic 모델 유효성 검증 경계값 |
-| `test_secret_storage_policy.py` | keyring 호출 패턴, DB에 평문 없음 검증 |
+| `test_secret_storage_policy.py` | 로컬 암호화 저장소 동작, DB와 저장소 파일에 평문 없음 검증 |
 
 ---
 
@@ -277,7 +277,7 @@ MVP에서 반드시 동작해야 하는 것:
 
 ```txt
 Phase 0: 문서 + 스캐폴딩                    ✅ 완료
-Phase 1: Config, DB, Keyring 기반            ✅ 완료
+Phase 1: Config, DB, Secret 저장소 기반      ✅ 완료
 Phase 2: Provider Adapter + Capability Mapper ✅ 완료
 Phase 3: Profile CRUD + UI 기본 화면         ✅ 완료
 Phase 4: Prompt Assembly + Lore Matching     ✅ 완료
@@ -292,6 +292,7 @@ v0.2.0 Vibe Fill Phase 1 (Persona)             ✅ 완료 (14필드 확장)
 v0.2.0 Vibe Fill Phase 2 (Lorebook)            ✅ 완료 (복수 엔트리)
 v0.2.0 Vibe Fill Phase 3 (Worldbook)           ✅ 완료 (청크 연쇄)
 v0.3.0 i18n + 설정 시스템                       ✅ 완료 (357키 × 5개 언어)
+v1.1.2 6차 감사 및 보안 강화 Remediation         ✅ 완료 (CORS 제한, Pydantic 검증, Inspector 버그)
 ```
 
 각 Phase 완료 조건은 `audit_roadmap.md`에서 정의한다.
@@ -301,7 +302,8 @@ v0.3.0 i18n + 설정 시스템                       ✅ 완료 (357키 × 5개 
 | 우선순위 | 항목 | 관련 문서 | 상태 |
 |:---:|---|---|:---:|
 | 🔴 높음 | PromptOrderPage 신규 구현 | spec §12.2, designs §10.9, DD-05 | ✅ 완료 |
-| 🔴 높음 | ModelProfilePage 파라미터 동적 가시성 | spec §11.1, designs §10.3, DD-13 | ✅ 완료 |
+| 🔴 높음 | SC-06a: ModelProfilePage 도메인 모델 매개변수 정합성 검증 | spec §11.1, designs §10.3, DD-13 | ✅ 완료 |
+| 🔴 높음 | SC-06b: ModelProfilePage 미지원 파라미터 UI 동적 숨김 | spec §11.1, designs §10.3, DD-13, DD-27 | 🟡 v2 로드맵 이연 |
 | 🟡 중간 | PromptSnapshot 구조 보완 | spec §12.6, designs §9.9 | ✅ 완료 |
 | 🟡 중간 | Provider Setup State 시각화 | spec §13.1, designs §10.2 | ✅ 완료 |
 | 🟡 중간 | ModelProfile Save 검증 강화 | spec §11.2, designs §10.3, DD-13 | ✅ 완료 |
@@ -361,3 +363,161 @@ v0.3.0 i18n + 설정 시스템                       ✅ 완료 (357키 × 5개 
 | API 유틸 | `api.js` | REST 래퍼, `showToast()`, `escapeHtml()` | ✅ |
 | 앱 진입점 | `app.js` | SPA 라우터, 모듈 import, `navigateTo()` | ✅ |
 
+---
+
+## 11. v1.1.2 6차 감사 및 보안 강화 조치 요약
+
+v1.1.2 6차 기술 감사 및 보안 강화 작업을 통해 시스템 안전성과 예외 처리 신뢰성을 비약적으로 높였습니다.
+
+### 11.1 CORS 자체 Origin Allowlist 격리 (SEC-F001)
+- `app.py`에서 `CORSMiddleware` allow_origins 목록을 자체 로컬 Origin인 `["http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1", "http://localhost"]`로 극도로 좁히는 샌드박싱 제한을 적용하였습니다. 이를 통해 웹 브라우저 환경에서의 CSRF 공격에 노출될 잠재적 결함을 차단하여 비허용 Origin에 대한 응답 노출을 제한하였습니다.
+
+### 11.2 Model Profile Pydantic Validation 및 422 반환 (DBG-F001)
+- `api/routes/profiles.py`의 `ModelProfileCreateRequest` 내 `settings_json` 필드에 대해 Pydantic `@field_validator`를 탑재하여 JSON 파싱 성공 여부와 백엔드의 `ModelGenerationSettings` 스키마와의 100% 동치 검증을 강제하였습니다. 검증 실패 시 API 레벨에서 즉각 422 Unprocessable Entity 에러를 안전하게 반환하게 되어 데이터베이스 오염을 전적으로 방지합니다.
+
+### 11.3 Prompt Inspector currentSessionId 예외 강건화
+- 프론트엔드 `chat_composer.js`의 `showPromptSnapshot` 함수 내에 세션 ID 참조 유무를 확실하게 판정하고(`getState('currentSessionId')`), 없을 시에는 `showToast`를 사용하여 부드러운 경고 메세지 발신 후 조기 탈출하도록 코드를 강화하여, 브라우저 콘솔 ReferenceError 런타임 크래시를 전격 해소하였습니다.
+
+### 11.4 CORS allowlist 차단 및 허용 검증 자동 테스트 및 격리 Mock App 설계 (SEC-F001 / DBG-F004)
+- `tests/test_cors.py` 파일에 FastAPI `TestClient` 기반의 CORS 전용 검증 스위트를 구축하였습니다. 기존 `create_app()` 구동으로 인한 lifespan 컨텍스트 로딩(SQLite 마이그레이션 및 Secret 저장소 초기화)이 headless CI 환경에서 무거운 인프라 의존성을 유발하는 결함을 해결하기 위해, 실제 앱과 100% 동일한 `CORSMiddleware` 설정만을 장착한 Minimal Mock FastAPI 앱을 사용하여 회귀 테스트를 격리 설계하였습니다. 허용 로컬 Origin(`localhost:8000` 등)에서의 OPTIONS preflight 및 일반 API 요청 수용 여부와 비허용 외부 악성 Origin(`http://evil.example.com` 등)에서의 요청이 브라우저에서 Access-Control-Allow-Origin 헤더 누락으로 차단되는 상태를 어떠한 인프라 의존성(DB, Secret 저장소 등)도 없이 단 0.1초 만에 검증하는 초고속 회귀 테스트 게이트를 구축하였습니다.
+
+### 11.5 ModelProfile settings_json 알 수 없는 키 차단 강건화 (DBG-F001)
+- `ModelGenerationSettings` 클래스에 Pydantic의 `model_config = ConfigDict(extra="forbid")` 설정을 강력히 적용하여, 8대 표준 파라미터 외의 알 수 없는 임의의 키가 settings_json에 유입되는 것을 API 레이어에서 422 상태 코드로 원천 거부하도록 하드닝을 완료하였습니다. 또한 `tests/test_profile_validation.py`에 `test_extra_fields_forbidden` 테스트 케이스를 신규 탑재하여 이 동작을 엄격히 단언합니다.
+
+### 11.6 spec.md 및 designs.md UI 숨김 현재형 명세 모순 해결 (IMP-F001)
+- 미지원 파라미터 UI 숨김 기능(SC-06b)의 v2 로드맵 이연 결정에 맞추어, `spec.md:904` 및 `designs.md:1245` UI 인수 검증 내에 명시되어 있던 현재형 필수 명세를 "v2 로드맵 이연"으로 완벽히 보강 및 동기화하여 문서 간 정합성을 최종 동기화하였습니다.
+
+### 11.7 e2e 수용 테스트 SC-06 도메인 capability 정교화 (IMP-F001)
+- `tests/test_e2e_acceptance.py` 내의 `TestSC06_ParameterHiding` 클래스명과 한글 주석에 잔존하던 "UI 숨김"이라는 명세를 v2 로드맵 이연 명세에 맞추어 도메인 capability 스펙 준수를 단언하는 `TestSC06_DomainCapability`로 개정하였습니다. 이를 통해 도메인 모델(`ModelCapability`)이 매개변수의 supported_parameters 여부를 정확히 필터링하고 식별하는지를 단언하는 구조로 정교화하여 모호성을 완벽하게 해소하였습니다.
+
+---
+
+## 12. v1.2.0 Turn 8 remediation 완료
+
+> 상태: **기능 구현 및 Turn 8 literal checklist 완료, 전체 audit gate HOLD**. 최신 계약은 spec.md §19.2.8과 DD-34다. `docs/audit/audit_report_9.md`는 coder remediation evidence이며, 2026-08-29 기준 독립 report 10은 기능 finding을 Verified로 유지하되 FIN-F019/XPF-F003 문서 provenance 복구 전까지 HOLD로 판정했다. 이후 판정은 `docs/audit/`의 더 높은 번호 독립 read-only 보고서가 대체한다.
+
+### 12.1 목표 런타임 흐름
+
+```txt
+사용자 메시지 저장
+  → SceneState + DynamicState 조회
+  → 최신 SceneState를 포함한 prompt 조립
+  → assistant 응답 streaming
+  → assistant message + PromptSnapshot 저장
+  → PostTurnProcessor 실행 (timeout 30초)
+      → 단일 구조화 분석 결과 파싱
+      → TurnResult 검증
+      → SceneStatePatch 검증/순수 적용
+      → DynamicState 변경 후보 검증
+  → PostTurnUnitOfWork.apply()
+      → TurnResult insert
+      → SceneState optimistic revision update
+      → DynamicState update
+      → commit 또는 전체 rollback
+  → WebSocket done(turn_result_status, scene_revision)
+```
+
+### 12.2 시스템 분해
+
+| 시스템 | 책임 | 금지 책임 |
+|---|---|---|
+| `TurnAnalyzer` | 후처리 prompt 생성, Provider 호출, strict JSON → TurnResult 후보 파싱 | DB write, patch 부분 적용 |
+| `SceneStateService` | 기본 상태 생성, patch 불변식 검증, 순수 함수 방식 next state 계산 | LLM 호출, HTTP 응답 |
+| `PostTurnProcessor` | analyzer/scene/dynamic orchestration, 실패 결과 정규화 | 직접 SQL commit |
+| `PostTurnUnitOfWork` | TurnResult/SceneState/DynamicState 단일 transaction | prompt 작성, UI 로직 |
+| `ChatService` | 기존 stream 흐름과 PostTurnProcessor 연결 | patch 세부 검증 중복 |
+| Chat API | 읽기 API 및 WebSocket payload 변환 | 도메인 규칙 구현 |
+| Inspector UI | 읽기 전용 표시와 접근성 | state mutation, retry |
+
+### 12.3 신규/변경 파일 책임표
+
+| 파일 | 책임 | 예상 크기 |
+|---|---|---:|
+| `src/chitchat/domain/scene_state.py` | `SceneState`, `SceneStatePatch`, validator, flag 계약 | M |
+| `src/chitchat/domain/turn_result.py` | outcome/status literal과 `TurnResult` 계약 | S |
+| `src/chitchat/services/scene_state_service.py` | patch 순수 적용기와 revision 검사 | M |
+| `src/chitchat/services/turn_analyzer.py` | 구조화 후처리 prompt/응답 파서 | M |
+| `src/chitchat/services/post_turn_processor.py` | 턴 후처리 orchestration과 failure normalization | M |
+| `src/chitchat/db/models.py` | `SceneStateRow`, `TurnResultRow` | S |
+| `src/chitchat/db/repositories.py` | 조회 repository와 `PostTurnUnitOfWork` | M |
+| `alembic/versions/<revision>_add_scene_and_turn_state.py` | 신규 테이블 및 기존 세션 backfill | M |
+| `src/chitchat/services/chat_service.py` | 최신 scene prompt 주입, 후처리 호출, done metadata 반환 | M |
+| `src/chitchat/services/prompt_service.py` | SceneState prompt block 생성/전달 | S |
+| `src/chitchat/api/routes/chat.py` | 두 GET API와 WebSocket done 확장 | M |
+| `frontend/js/pages/chat_composer.js` | Turn/Scene Inspector 탭과 CTA | M |
+| `frontend/js/api.js` | 기존 `apiGet` 재사용; 신규 transport helper 금지 | XS/변경 없음 우선 |
+| `frontend/css/components.css` | 상태 배지와 Inspector 섹션 | S |
+
+### 12.4 알고리즘 메모
+
+#### A. Scene patch 적용
+
+```txt
+validate revision
+→ validate references and disjoint sets
+→ deep-copy current state
+→ apply scalar replacements
+→ remove then add characters/events
+→ remove then set flags
+→ reject no-op
+→ increment revision exactly once
+```
+
+입력 SceneState를 mutate하지 않는다. 실패 시 caller가 기존 객체를 그대로 재사용할 수 있어야 한다.
+
+#### B. 후처리 실패 정규화
+
+```txt
+timeout / provider error / invalid JSON / schema error
+→ TurnResult(
+     outcome="no_state_change",
+     analysis_status="failed",
+     scene_patch=None,
+     analysis_error=sanitized message <= 1000 chars,
+     dynamic_state_mode="unchanged"
+   )
+→ failed TurnResult 저장
+→ SceneState update 0건
+→ SceneState와 DynamicState 변경 없음
+```
+
+#### C. 트랜잭션
+
+`PostTurnUnitOfWork`는 기존 repository의 메서드를 순차 호출하지 않는다. 하나의 SQLAlchemy session/transaction 안에서 row insert/update를 수행한다. `SceneStateRow.revision == expected_revision` 조건이 0행을 갱신하면 conflict로 rollback한다.
+
+#### D. Prompt 연결
+
+SceneState는 system 영역의 별도 `[현재 장면 상태]` 블록으로 삽입한다. 빈 기본 상태면 블록을 생략한다. 최대 포함량은 location 200자, time 100자, summary 2000자, character 32개, event 최근 10개, flag 32개다. 초과 데이터는 저장 단계에서 이미 거부되어야 한다.
+
+### 12.5 구현 순서
+
+```txt
+P13-A 문서 승인
+→ P13-B 도메인 타입/순수 validator
+→ P13-C DB migration/repository/UoW
+→ P13-D analyzer/processor
+→ P13-E ChatService/prompt/API 통합
+→ P13-F Inspector UI
+→ P13-G 수용 테스트/문서/감사
+```
+
+DB migration과 public WebSocket 계약 변경 전에 도메인 타입을 먼저 동결한다. Analyzer와 UI는 타입 동결 뒤 병렬 작업이 가능하지만 ChatService 통합은 persistence checkpoint 이후에만 시작한다.
+
+### 12.6 유지보수 규칙
+
+1. `TurnResult` JSON field를 추가할 때 spec, model, sample, API response, Inspector를 동시에 갱신한다.
+2. SceneState migration 없이 blob schema를 변경하지 않는다. 향후 schema version 필드가 필요해지면 별도 DD를 작성한다.
+3. player agency fixture는 삭제하거나 완화하지 않는다.
+4. 후처리 실패를 streaming 실패로 승격하지 않는다.
+5. TurnResult는 수정 API를 제공하지 않는다.
+
+### 12.7 remediation 결과
+
+- Persona/Vibe Fill/ChatProfile/DynamicState의 runtime identity를 `AIPersona(ai_)`로 통일하고 9섹션 원문은 `source_persona_json`에 보존한다.
+- SceneState active facts/hooks와 character별 bounded DynamicState를 다음 prompt에 역전파한다.
+- strict PromptOrder, total context allocator, 최근 64-message contiguous history, input/output/snapshot/blob hard cap을 적용한다.
+- session single-writer, 명시적 user message linkage, TurnResult unique, Scene/Dynamic DB CAS, durable failure, 전체 graph delete를 적용한다.
+- Provider URL policy, WebSocket Origin/capability/frame/rate, safe DOM, CSP, secret compensation을 적용한다.
+- 검증: ruff PASS, mypy PASS, pytest 280 PASS, PyInstaller 108.1 MB build PASS, packaged health/index/FK smoke PASS.
+- Turn 8 보강: message당 256 KiB query preview/page 2 MiB diagnostic cursor, chat_messages composite indexes, 2 MiB 전후/100 MiB 첫·중간 위치와 1천/1만/10만 다중 세션 query-plan/latency gate.
+- Turn 6 보강: exact commitment, analyzer 64/256 KiB, session causal queue/aggregate rate, one-time capability, legacy blob preflight, cursor history/DOM 500, DOM-safe model option.

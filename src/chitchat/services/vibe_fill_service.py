@@ -101,7 +101,10 @@ class VibeFillService:
             if not api_key:
                 return VibeFillResult(
                     success=False,
-                    error="API Key가 설정되지 않았습니다.",
+                    error=(
+                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                    ),
                 )
 
         # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
@@ -265,7 +268,10 @@ class VibeFillService:
             if not api_key:
                 return LoreFillResult(
                     success=False,
-                    error="API Key가 설정되지 않았습니다.",
+                    error=(
+                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                    ),
                 )
 
         # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
@@ -408,7 +414,10 @@ class VibeFillService:
             if not api_key:
                 return WorldFillResult(
                     success=False,
-                    error="API Key가 설정되지 않았습니다.",
+                    error=(
+                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                    ),
                 )
 
         # Provider adapter 준비

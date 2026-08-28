@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from chitchat.config.paths import get_app_data_dir, get_db_path
@@ -34,6 +34,40 @@ class AppSettings(BaseSettings):
     app_data_dir: Path = Field(default_factory=get_app_data_dir)
     log_level: str = Field(default="INFO")
     default_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    cors_allow_origins: list[str] = Field(
+        default=[
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+            "http://127.0.0.1",
+            "http://localhost",
+        ]
+    )
+
+    @field_validator("cors_allow_origins")
+    @classmethod
+    def validate_cors_origins(cls, v: list[str]) -> list[str]:
+        """CORS 허용 오리진이 안전한 로컬 오리진인지 검증한다.
+
+        와일드카드('*'), 'null', 외부 호스트 도메인을 거부하여 보안 우회를 방지한다.
+        """
+        from urllib.parse import urlparse
+        for origin in v:
+            if origin == "*":
+                raise ValueError("CORS allowlist에 와일드카드('*')는 허용되지 않습니다. (보안 정책 실패)")
+            if origin == "null":
+                raise ValueError("CORS allowlist에 'null'은 허용되지 않습니다. (보안 정책 실패)")
+
+            parsed = urlparse(origin)
+            if not parsed.scheme or parsed.scheme not in ("http", "https"):
+                raise ValueError(f"CORS allowlist 항목의 scheme이 올바르지 않습니다: {origin}")
+
+            hostname = parsed.hostname
+            if not hostname or hostname not in ("localhost", "127.0.0.1"):
+                raise ValueError(
+                    f"CORS allowlist에 비-로컬 호스트는 허용되지 않습니다: {origin}. "
+                    "오직 'localhost' 및 '127.0.0.1' 기반 로컬 Origin만 허용됩니다."
+                )
+        return v
 
     @property
     def db_path(self) -> Path:

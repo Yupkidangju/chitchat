@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from chitchat.domain.provider_contracts import (
     ModelGenerationSettings,
@@ -97,6 +97,24 @@ class LoreEntryData(BaseModel):
     content: str = Field(min_length=1, max_length=6000)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True
+
+    @field_validator("activation_keys")
+    @classmethod
+    def validate_activation_keys(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_key in value:
+            key = raw_key.strip()
+            folded = key.casefold()
+            if not key:
+                raise ValueError("activation key는 공백 제거 후 1자 이상이어야 합니다.")
+            if len(key) > 120:
+                raise ValueError("activation key는 120자 이하여야 합니다.")
+            if folded in seen:
+                raise ValueError("activation key는 대소문자 무시 기준으로 중복될 수 없습니다.")
+            seen.add(folded)
+            cleaned.append(key)
+        return cleaned
 
 
 class LorebookData(BaseModel):

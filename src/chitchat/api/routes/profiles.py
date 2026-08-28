@@ -14,7 +14,9 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from chitchat.api.dependencies import get_profile_service, get_vibe_fill_service
 from chitchat.services.profile_service import ProfileService
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from chitchat.domain.provider_contracts import ModelGenerationSettings
+from chitchat.domain.prompt_order import normalize_prompt_order
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,23 @@ class ModelProfileCreateRequest(BaseModel):
     provider_profile_id: str
     model_id: str
     settings_json: str = Field(default="{}")
+
+    @field_validator("settings_json")
+    @classmethod
+    def validate_settings_json(cls, v: str) -> str:
+        # [v1.1.2] settings_json 검증 로직 추가 (DBG-F001):
+        # JSON 유효성 검사 및 ModelGenerationSettings 스키마 검증
+        try:
+            data = json.loads(v)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"유효하지 않은 JSON 형식입니다: {e}")
+
+        try:
+            ModelGenerationSettings.model_validate(data)
+        except Exception as e:
+            raise ValueError(f"모델 설정 필드 또는 값 검증 실패: {e}")
+
+        return v
 
 
 class ModelProfileResponse(BaseModel):
@@ -53,6 +72,15 @@ class ChatProfileCreateRequest(BaseModel):
     worldbook_ids: list[str] = Field(default_factory=list)
     prompt_order_json: str = Field(default="[]")
     system_base: str = Field(default="")
+
+    @field_validator("prompt_order_json")
+    @classmethod
+    def validate_prompt_order_json(cls, value: str) -> str:
+        try:
+            raw = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("prompt_order_json은 유효한 JSON이어야 합니다.") from exc
+        return json.dumps(normalize_prompt_order(raw), ensure_ascii=False)
 
 
 class ChatProfileResponse(BaseModel):

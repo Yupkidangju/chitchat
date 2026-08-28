@@ -2,8 +2,8 @@
 
 ## 문서 메타
 
-- 문서 버전: `v1.0.0`
-- 상위 문서: `spec.md v1.0.0`
+- 문서 버전: `v1.1.3`
+- 상위 문서: `spec.md v1.1.3`
 - 목적: 프로젝트의 핵심 결정과 그 이유, 기각한 대안을 기록하여 동일한 논쟁이 반복되는 것을 방지한다.
 
 ---
@@ -72,24 +72,26 @@ Gemini, OpenRouter API Key를 안전하게 저장해야 한다. SQLite 평문 �
 
 ### 결정
 
-**OS keyring**을 사용하고, DB에는 `secret_ref` 문자열만 저장한다.
+**홈 폴더 앱 데이터의 로컬 암호화 저장소**를 사용하고, DB에는 `secret_ref` 문자열만 저장한다.
 
 ### 대안과 기각 사유
 
 | 대안 | 기각 사유 |
 |---|---|
-| SQLite 암호화 (SQLCipher) | 추가 바이너리 의존성, 마스터 키 관리 문제 추가 |
+| SQLite 암호화 (SQLCipher) | 추가 바이너리 의존성, 전체 DB 암호화 범위가 필요 이상으로 큼 |
 | .env 파일 | 평문 파일, 실수로 Git에 올라갈 위험 |
-| 별도 암호화 JSON | 키 파생 함수, 암호 관리 UX 추가 |
+| OS keyring | Linux headless/CI 환경에서 D-Bus/SecretService 의존성으로 저장 실패 및 테스트 hang 위험 |
 | 환경변수만 | 사용자가 매번 설정해야 함, UX 악화 |
+| 마스터 패스워드 기반 저장 | 같은 사용자 계정 탈취 상황까지 더 강하게 방어할 수 있으나, 앱 사용 시 암호 입력 UX가 추가됨 |
 
 ### 결과
 
-- `keyring` 라이브러리로 OS 비밀 저장소 접근
-- Service name: `chitchat:{provider_profile_id}`
-- Username: provider kind (`gemini`, `openrouter`)
+- `cryptography.fernet.Fernet`으로 API Key를 암호화해 저장
+- 저장소: `{app_data_dir}/secrets/secret_store.json`
+- 로컬 키: `{app_data_dir}/secrets/local_secret.key`
+- Secret ref: `chitchat:{provider_profile_id}`
 - LM Studio는 secret 불필요 (`secret_ref = null`)
-- Keyring 백엔드 미사용 시 Secret 패널에 에러 표시
+- 로컬 키 파일을 함께 저장하므로 같은 사용자 계정 권한을 획득한 공격자까지 방어하지는 않는다.
 
 ---
 
@@ -661,19 +663,19 @@ WebSocket 프로토콜에 `{"type": "cancel"}` 수신 메시지 타입을 추가
 
 ---
 
-## DD-22: Keyring Fallback 에러 안내 (v1.1.1)
+## DD-22: Secret 저장소 에러 안내 (v1.1.1, v1.1.3 갱신)
 
 ### 배경
 
-Linux headless 환경에서 `keyring` 백엔드(SecretService/gnome-keyring)가 없으면 `KeyStoreError`가 발생한다. 기존에는 HTTP 500으로 빠져 사용자에게 원인이 불명확했다.
+Linux headless 환경에서 기존 `keyring` 백엔드(SecretService/gnome-keyring)가 없으면 `KeyStoreError`가 발생했다. v1.1.3부터는 OS keyring을 제거하고 로컬 암호화 저장소로 전환했지만, 저장소 파일 손상 또는 앱 데이터 디렉토리 권한 문제는 여전히 사용자에게 명확히 안내해야 한다.
 
 ### 결정
 
-`providers.py`의 create/update 엔드포인트에서 `KeyStoreError`를 명시적으로 잡아 **422 + 설치 안내 메시지**를 반환한다.
+`providers.py`의 create/update 엔드포인트에서 `KeyStoreError`를 명시적으로 잡아 **422 + 앱 데이터 디렉토리의 secrets 폴더 점검 안내 메시지**를 반환한다.
 
 ### 결과
 
-- `providers.py`: `except KeyStoreError` → `HTTPException(422, "gnome-keyring 또는 kwalletmanager를 설치해주세요")`
+- `providers.py`: `except KeyStoreError` → `HTTPException(422, "{app_data_dir}/secrets 파일 상태와 권한을 확인해주세요")`
 
 ---
 
@@ -716,3 +718,322 @@ Worldbook 청크 연쇄 생성 시 `prev_titles`가 무제한 증가하면 토�
 - `frontend/js/app.js`: 중앙 라우터로 재작성, 모든 페이지 모듈 import
 - `frontend/index.html`: 13개 `<script>` → `<script type="module">` 단일 진입점
 - `src/chitchat/api/app.py`: `NoCacheMiddleware` 추가
+
+---
+
+## DD-25: CORS 자체 Origin Allowlist 제한 및 보안 경계 강화 (v1.1.2)
+
+### 배경
+
+로컬 실행 환경의 무인증 백엔드 API에서 와일드카드 `allow_origins=["*"]`를 사용하는 경우, 사용자가 웹 서핑 중 악성 CSRF(Cross-Site Request Forgery) 사이트에 접속했을 때 로컬 백엔드로 임의의 무단 요청(예: 로컬 데이터 탈취, 프로필 변조 등)을 보낼 수 있는 심각한 보안 경계 침투 위험이 있었습니다.
+
+### 결정
+
+**CORS의 `allow_origins`를 자체적으로 신뢰할 수 있는 로컬 Origin allowlist로 한정 및 제한한다.**
+허용된 Origin: `["http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1", "http://localhost"]`
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| `allow_origins=["*"]` 유지 + API 토큰 도입 | 로컬 싱글유저 데스크톱 SPA 환경에서 복잡한 API 토큰 셋업/인증/보관 오버헤드가 지나치게 증가하며, 토큰 유실 위험이 수반됨 |
+| HTTP Basic Auth 도입 | 웹 클라이언트의 매 요청마다 자격증명 헤더를 관리해야 하므로 프론트엔드 연동 복잡도 증가 |
+
+### 결과
+
+- `src/chitchat/api/app.py` 내 `CORSMiddleware` 설정을 수정하여 허용 호스트를 명확히 고정하고 보안 취약성 `(SEC-F001)`에 대응하여 외부 Origin에 대한 브라우저 응답 노출을 제한하였습니다.
+- **[v1.1.2 추가 조치]** `tests/test_cors.py` 통합 회귀 테스트 수트를 신규 구축하여 허용된 로컬 Origin (`http://localhost:8000` 등)의 CORS preflight 및 일반 API 요청 허용과 비허용 외부 Origin (`http://evil.example.com` 등)의 브라우저 스크립트 접근 차단을 자동 단언 및 검증하는 안전망을 수립하였습니다.
+
+---
+
+## DD-26: Pydantic Model Profile JSON Schema validation 도입 (v1.1.2)
+
+### 배경
+
+모델 생성 파라미터를 담는 `settings_json`은 텍스트 필드로 저장되나, 생성/수정 요청 시 사전에 해당 JSON이 규격에 부합하는지 검증하지 않아 유효하지 않은 JSON이 들어가거나 런타임 추론 에러가 유발될 우려가 있었습니다. 또한, 프론트엔드 미지원 파라미터 UI 동적 숨김 기능(SC-06b)이 v2로 이연됨에 따라, 백엔드 레벨에서 API 저장 시 확실한 스키마 검증 안전망을 구축할 필요가 생겼습니다.
+
+### 결정
+
+**`ModelProfileCreateRequest`의 `settings_json` 필드에 대해 Pydantic `@field_validator`를 활용한 JSON 유효성 검사 및 `ModelGenerationSettings` 스키마 강제 규칙을 적용한다.**
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| 프론트엔드 폼에서만 검증 | API 클라이언트 직접 요청 또는 우회 공격 시 스키마가 깨진 잘못된 데이터가 무방비로 DB에 수용됨 |
+| 단순 JSON 파싱만 검증 (`json.loads`) | JSON 형식 자체는 맞으나 모델 생성 규격(`temperature`, `max_output_tokens` 등의 타입 및 유효범위)에 안 맞는 값이 저장되는 것을 막지 못함 |
+
+### 결과
+
+- `src/chitchat/api/routes/profiles.py`에 `@field_validator("settings_json")`을 구현하여, JSON 검증 또는 `ModelGenerationSettings`의 Pydantic model 스키마 검증 통과 실패 시 즉시 API 레벨에서 422 Unprocessable Entity 에러를 반환하게 설계 및 배포하였습니다.
+- **[v1.1.2 추가 조치]** `ModelGenerationSettings` Pydantic 모델에 `model_config = ConfigDict(extra="forbid")` 설정을 적용하여 8대 표준 파라미터 외의 알 수 없는 임의의 키가 주입될 경우 즉시 422 에러로 차단하도록 강건화하였으며, `tests/test_profile_validation.py`에 `test_extra_fields_forbidden` 회귀 테스트 케이스를 탑재하여 데이터 무결성을 완벽하게 보증하였습니다.
+
+---
+
+## DD-27: 모델 파라미터 UI 동적 숨김(SC-06b)의 v2 로드맵 이연 및 API 검증 안전망 대체 (v1.1.2)
+
+### 배경
+
+원래는 모델별 `supported_parameters` 목록에 포함되지 않는 파라미터 컨트롤을 UI상에서 동적으로 숨겨야 하는 명세(SC-06b)가 있었습니다. 그러나 v1.1.2 패치 단계에서 이를 완벽하게 웹 SPA 프론트엔드로 구현하는 것은 v1 릴리즈의 안전성과 복잡성을 크게 위협하는 요소로 분석되었습니다. 또한, 백엔드 Pydantic 검증 강화(`extra="forbid"`)를 통해 8대 공통 파라미터 외의 추가 키 유입을 완벽히 422 에러로 거부하는 안전망이 완성되었기 때문에, 클라이언트 측의 가시성 은닉 요구사항은 v2 로드맵으로 연기할 여지가 생겼습니다.
+
+### 결정
+
+**미지원 파라미터 UI 동적 숨김(SC-06b) 기능을 v2 로드맵으로 공식 이연하고, v1에서는 백엔드 Pydantic extra-forbid 스키마 검증과 UI의 자유 JSON 입력 폴백(fallback) 구조를 채택한다.**
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| v1에 UI 동적 숨김 억지 구현 | 각 Provider의 동적 Capability 메타데이터가 프론트엔드 렌더링 타이밍과 얽혀 상태 관리가 비대해지고, v1 배포 일정이 지연됨 |
+| 검증 없이 방치 | UI에서 입력한 비표준 파라미터가 백엔드 검증 없이 DB에 축적되어 런타임 LLM API 호출 시 500 장애를 유발할 우려가 큼 |
+
+### 결과
+
+- `spec.md` 및 `designs.md` 전역에 흩어져 있던 현재형 필수 명세 문구를 "v2 로드맵 이연"으로 완벽히 보강 및 일치화하여 문서 간 정합성을 동기화하였습니다.
+- 이를 통해 v1 릴리즈는 8대 파라미터 외 추가 키 차단이라는 강력한 안전 보호망을 확보하면서도 프론트엔드 구현 오버헤드를 현명하게 제어하여 품질 완성도를 대폭 끌어올렸습니다.
+
+---
+
+## DD-28: CORS 테스트의 lifespan/DB/Secret 저장소 의존성 고립화 결정 [v1.1.2, v1.1.3 갱신]
+
+### 배경
+
+`TestClient(create_app())` 구동 시 lifespan 이벤트가 강제로 트리거되며 백엔드의 DB 마이그레이션과 Secret 저장소 초기화(`KeyStore()`)가 실행됩니다. v1.1.3에서 keyring D-Bus 의존성은 제거되었지만, 테스트 관심사와 무관한 파일 I/O 및 SQLite 락은 계속 격리해야 합니다.
+
+### 결정
+
+CORS 테스트의 관심사는 순수하게 `CORSMiddleware`가 로컬 Origin 리스트를 엄격하게 화이트리스팅하는지에 국한되므로, 무겁고 hang을 유발하는 lifespan 인프라를 완전히 격리하고, 동일한 CORSMiddleware 세팅을 장착한 Minimal Mock FastAPI 앱을 사용하여 테스트를 고립화(Isolation)하는 아키텍처를 채택한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| `TestClient(create_app())`을 사용하고 lifespan 모킹을 시도 | `create_app()` 내부에 깊이 결합된 여러 전역 상태와 startup/shutdown 로직, 그리고 alembic 마이그레이션을 안전하게 끊어내기가 매우 번거롭고, 향후 백엔드 초기화 로직 변경 시 테스트가 쉽게 깨질 우려가 큼. |
+| DB Lock 방지용 세마포어 도입 | CORS 검증 관심사와 무관한 DB/Secret 저장소 파일 I/O를 계속 끌어들이므로 근본적인 해결책이 되지 않음. |
+
+### 결과
+
+- `tests/test_cors.py`에 실제 앱과 100% 동일한 `CORSMiddleware` 구성을 갖춘 Minimal Mock FastAPI 앱을 구축하여 `TestClient`에 바인딩함으로써 테스트를 완전히 격리하였습니다.
+- 단독 실행 시 8개 테스트 케이스가 0.1초 이내에 hang 없이 100% 통과하여, CI 파이프라인의 안전성과 신뢰성을 극대화하였습니다.
+- 한국어 주석과 문서화 원칙 및 버전 식별 마커 `[v1.1.2]`를 적용하였습니다.
+
+---
+
+## DD-29: 로컬 암호화 저장소 전환(keyring 제거) 및 구 버전 업그레이드 정책 [v1.1.3]
+
+### 배경
+
+v1.1.3에서 기존 OS keyring/SecretService D-Bus 의존성을 완전히 제거하고 `{app_data_dir}/secrets/secret_store.json` + `local_secret.key` 기반 로컬 암호화 저장소로 전환하였다. 이로 인해 기존 keyring에 저장되어 있던 API Key 데이터를 읽어올 수 없게 되며, DB에 저장된 `secret_ref`가 있더라도 로컬 저장소에는 해당 키 데이터가 유실된 상태(Stale)가 발생할 수 있다. 이에 대한 안전한 처리 및 사용자 안내 정책이 필요하다.
+
+### 결정
+
+keyring 패키지 의존성을 완전히 제거했으므로 기존 keyring으로부터의 자동 마이그레이션 대신, **"기존 사용자의 API Key 재입력 유도 및 명확한 에러 경계 제공"** 정책을 채택한다.
+- 백엔드 서비스(`provider_service`, `chat_service`, `vibe_fill_service`)에서 DB의 `secret_ref`는 존재하나 로컬 `KeyStore`에 실제 키가 저장되지 않은 경우(Stale Secret Reference)를 탐지한다.
+- 이 경우 단순히 401 Unauthorized 오류나 알 수 없는 LLM 호출 실패 대신, "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. 설정 화면에서 API Key를 다시 입력하고 저장해주세요."라는 구체적인 진단 오류(`KeyStoreError`를 포착하여 변환된 안내 메시지)를 프론트엔드로 즉시 전송하여 재입력을 직관적으로 강제한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| 한 릴리즈 동안 `keyring` dual-read를 통해 점진적 마이그레이션 수행 | `keyring` 패키지 의존성을 즉시 제거해야 하는 headless 리눅스 운영 목적에 반하며, 여전히 OS keyring D-Bus가 없는 환경에서 KeyStoreError 부팅 락이 발생할 여지가 잔존함. |
+| 조용히 API Key 없이 호출 시도 | LLM API 레이어에서 401 Unauthorized 또는 403 Forbidden 에러만 발생하여, 사용자는 원인을 파악하지 못해 연결 실패 장애로 오인할 우려가 큼. |
+
+### 결과
+
+- `KeyStore.get_key()` 호출 결과가 `None`이고 DB에 `secret_ref`가 명시된 경우를 백엔드 서비스 계층에서 명확히 검증하여, 사용자 친화적인 보안 저장소 마이그레이션 안내 메시지를 반환합니다.
+- 사용자는 복잡한 수동 마이그레이션 명령 없이, 설정 페이지에서 Provider API Key를 1회 재입력함으로써 안전하게 새로운 저장소 체계로 이관을 완료할 수 있습니다.
+
+---
+
+## DD-30: Accepted Risks - 보안 및 내구성 예외 수용 [v1.1.3]
+
+### 배경
+
+`AI_AUDIT_DOC_STANDARD.md` §7 및 보안 감사 요구사항에 따라, 구현상의 Accepted Risk(수용된 위험)들에 대해 기술적 타협 범위, 책임자(Owner), 사유, 만료 및 재검토 조건을 명시적으로 문서화하여 기술 부채와 위험 관리를 공식화한다.
+
+### 결정
+
+다음 두 가지 항목을 v1.1.3 버전의 공식 수용된 위험(Accepted Risks)으로 승인하고 관리한다.
+
+#### 1. 비-POSIX 환경 권한 제어 실패 위험 수용
+- **위험 명칭:** Non-POSIX Environment Chmod Failure Soft-fail
+- **영향 범위:** Windows 및 Python `os.name != "posix"` 환경에서 로컬 키 및 잠금 파일 생성 시 소유자 전용 권한(`0o600`) 강제 실패 현상. 해당 환경에서 권한 강제 실패 시 하드 페일(애플리케이션 즉시 중단)하는 대신 Warning 경고를 남기고 소프트 페일로 우회 기동함. macOS 환경은 Python에서 `os.name == "posix"`로 감지되므로 본 soft-fail 수용 범위에서 제외되며 POSIX hard-fail 정책(실패 시 KeyStoreError 발생)을 엄격히 적용함.
+- **위험 책임자(Owner):** System Architect / Security Manager
+- **수용 사유:**
+  - Windows 데스크톱 환경에서는 기본적으로 홈 디렉토리 단위의 OS 접근 제어 목록(ACL) 격리가 작동하고 있음.
+  - 본 프로그램은 싱글유저 데스크톱 클라이언트용 CLI/FastAPI 환경으로 동작하므로, 다중 사용자 공유 호스트가 아닌 이상 추가 chmod 실패가 실질적인 로컬 기밀성 붕괴로 이어질 확률이 극히 낮음. 하드 페일 시 다수의 데스크톱 사용자 기동 불가 오류를 방지하기 위해 경고 처리로 타협함.
+- **만료 및 재검토 조건:** 차기 메이저 버전(v2.0.0) 릴리스 시점 혹은 멀티-테넌트(Multi-tenant) 클라우드 호스팅 모드 도입 시 윈도우용 pywin32 API 또는 별도 보안 격리 모듈 도입 여부를 재심사함.
+
+#### 2. 파일/디렉토리 fsync 생략에 따른 전원 손실 내구성 비보장
+- **위험 명칭:** Exclusion of Fsync Durability Boundary
+- **영향 범위:** 운영체제 크래시, 갑작스러운 하드웨어 전원 차단(Power Loss) 시 OS 디스크 쓰기 버퍼 미플러시로 인한 `local_secret.key` 및 `secret_store.json` 파일 손상 혹은 빈 파일 생성 유발 위험.
+- **위험 책임자(Owner):** System Architect / Database Administrator
+- **수용 사유:**
+  - 로컬 비밀키 및 저장소 정보는 API Key 재입력만으로 100% 즉시 복구가 가능한 무상태(Stateless) 성격을 가짐.
+  - 매번 파일 생성/대체 시 디스크에 물리적으로 플러싱하는 fsync 명령을 강제하는 것은 디스크 I/O 병목을 일으켜 데스크톱 로컬 애플리케이션의 응답 지연을 유발하므로, 비용 대비 보안 및 가치 실익이 낮음. 수동 백업 및 OS 복구 솔루션의 가용 범위에 의존함.
+- **만료 및 재검토 조건:** 차기 마이너 버전(v1.2.0) 설계 시 트랜잭션 보장형 데이터 저장 포맷 도입 및 자동 로컬 백업 사양 검토 시점에 내구성 보장 강화를 재평가함.
+
+---
+
+## DD-31: 사용자 트리거 기반 TurnResult 및 SceneStatePatch 아키텍처 [v1.2.0 계획]
+
+### 상태
+
+Accepted — 구현 및 전체 테스트 통과 완료.
+
+### 배경
+
+현재 시스템은 사용자의 메시지를 중심으로 AI 응답, 관계, 감정, 기억을 갱신하는 턴 기반 RP 시스템이다. 이 구조는 백그라운드 시뮬레이션을 목표로 하지 않으므로 사용자 입력이 없을 때 세계가 정지하는 것이 올바르다.
+
+그러나 장기 RP에서는 자연어 응답 속에 발생한 장소 이동, 등장인물 변화, 진행 사건, 확정 사실이 구조화되어 남지 않아 다음 문제가 발생할 수 있다.
+
+- 다음 턴에서 장소와 등장인물이 일관되게 유지되지 않음
+- AI의 제안과 실제 확정 사건을 구분하기 어려움
+- 사용자가 선언하지 않은 행동을 시스템이 확정할 위험
+- 캐릭터 DynamicState와 장면 변화가 서로 다른 분석 호출에서 불일치
+- 후처리 실패 시 부분 상태만 저장될 위험
+
+### 결정
+
+1. 사용자 메시지가 저장될 때만 세계 턴을 진행한다.
+2. assistant 자연어 응답은 기존처럼 streaming으로 먼저 생성·저장한다.
+3. streaming 완료 후 단일 구조화 분석 호출로 `TurnResult`, `SceneStatePatch`, 캐릭터 DynamicState 변경 후보를 생성한다.
+4. 장면은 세션별 현재 snapshot인 `SceneState`로 저장하고, AI는 전체 snapshot이 아닌 `SceneStatePatch`만 제안한다.
+5. patch 적용과 TurnResult/DynamicState 저장은 하나의 DB transaction으로 묶는다.
+6. 분석 실패 시 failed TurnResult만 기록하고 장면/캐릭터 상태는 변경하지 않는다.
+7. UI는 조회 전용 Inspector만 제공하며 수정/retry/rollback은 제공하지 않는다.
+
+### 대안과 기각 사유
+
+#### 대안 A: assistant 응답 자체를 JSON envelope로 생성
+
+- 장점: LLM 호출 1회
+- 기각: streaming UX가 깨지고 JSON 일부가 사용자에게 노출될 수 있다. 자연어 품질과 구조화 신뢰성을 동시에 만족시키기 어렵다.
+
+#### 대안 B: 자연어 응답을 regex/키워드로 분석
+
+- 장점: 추가 LLM 비용 없음
+- 기각: 부정문, 가정문, 대사, 미래형을 확정 사실과 안정적으로 구분할 수 없다. player agency 위반 위험이 높다.
+
+#### 대안 C: 매 턴 전체 SceneState를 다시 생성해 덮어쓰기
+
+- 장점: 구현이 단순함
+- 기각: LLM이 언급하지 않은 기존 상태를 누락시켜 데이터가 조용히 사라질 수 있다. revision conflict와 변화 감사도 어렵다.
+
+#### 대안 D: TurnResult를 assistant message의 단일 JSON 컬럼에만 저장
+
+- 장점: 테이블 추가 최소화
+- 기각: 상태/결과 책임이 메시지 테이블에 결합되고 assistant message당 unique 결과, status query, transaction 경계를 명확히 관리하기 어렵다.
+
+#### 대안 E: SceneState와 DynamicState를 독립적으로 commit
+
+- 장점: 기존 repository 재사용 가능
+- 기각: 하나만 성공하는 부분 적용이 가능해 동일 턴의 사실이 불일치한다.
+
+### 결과
+
+- 신규 도메인 계약: `SceneState`, `SceneStatePatch`, `TurnResult`
+- 신규 저장소: `scene_states`, `turn_results`
+- 신규 서비스 경계: `SceneStateService`, `TurnAnalyzer`, `PostTurnProcessor`, `PostTurnUnitOfWork`
+- public API 2개와 WebSocket done payload 2개 필드 추가
+- 후처리 LLM 호출 1회가 턴마다 추가되지만 기존 DynamicState 분석과 통합해 호출 증가를 1회로 제한
+- 상태 변경은 revision 기반 optimistic concurrency와 단일 transaction으로 보호
+
+### 비용 및 운영 기준
+
+- 후처리 timeout: 30초
+- 재시도: 0회
+- max output: 2048 tokens
+- temperature: 지원 시 0.1
+- 실패 시 사용자 응답 보존율: 100%
+- patch 부분 적용 허용률: 0%
+
+### 재검토 조건
+
+- 후처리 실패율이 최근 100턴에서 5%를 초과할 때
+- 평균 후처리 지연이 10초를 초과할 때
+- TurnResult 때문에 턴당 Provider 비용이 기존 대비 30% 이상 증가할 때
+- 세션 간 공유 세계, rollback, 수동 편집 요구가 승인될 때
+
+---
+
+## DD-32: multi-audit remediation의 canonical RP state와 bounded trust boundary (v1.2.0)
+
+### 상태
+
+Accepted — 구현 및 재감사 진행 중.
+
+### 배경
+
+2026-08-28 multi-audit는 AIPersona와 PersonaCard의 ID/FK 분열, 다음 prompt로 돌아오지 않는 DynamicState/TurnResult, 전체 예산이 없는 context assembly, 동시성·실패·migration·삭제·WebSocket·Provider URL·DOM 경계 결함을 FIN-F001~FIN-F022로 확인했다. DD-31의 일부 구현 완료 주장은 이 증거와 충돌하므로 철회한다.
+
+### 결정
+
+1. 기존 ChatProfile, Vibe Fill, PromptService가 사용하는 `AIPersona(ai_)`를 canonical runtime character로 고정한다. PersonaCard는 원문 호환 아카이브다.
+2. `SceneState.active_facts/unresolved_hooks`를 bounded live continuity projection으로 사용하고 TurnResult는 append-only audit log로 유지한다.
+3. `no_change`는 scene/dynamic/continuity 전체 불변, `failed`는 전체 state 불변과 durable failure record를 뜻한다. keyword fallback의 state mutation은 제거한다.
+4. `TurnCoordinator` single-writer, 명시적 user message linkage, DB CAS/unique를 함께 적용한다.
+5. PromptOrder는 strict object schema로 통일하고 모든 source를 하나의 total context budget에 넣는다.
+6. WebSocket은 local Origin과 frame/rate 제한, Provider URL은 kind별 egress 정책, blob은 bounded decode, UI는 safe DOM을 적용한다.
+7. 세션 명시 삭제는 관련 RP graph 전체를 원자적으로 삭제한다. partial DB는 topology가 완전한 마지막 revision만 stamp하고 그 외에는 fail-stop한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| PersonaCard를 canonical로 전환 | 현재 ChatProfile/API/Vibe Fill의 AIPersona 계약과 기존 사용자 데이터를 대규모 변환해야 한다. |
+| 두 character 모델을 암시적으로 name mapping | 이름 변경·중복에서 무결성을 보장할 수 없다. |
+| TurnResult만 매 턴 prompt에 재주입 | append-only log가 다시 O(N) context가 되고 resolved lifecycle을 표현하지 못한다. |
+| CORS만으로 WebSocket 보호 | WebSocket handshake에는 CORS middleware가 동일하게 적용되지 않는다. |
+| 모든 custom Provider URL 허용 | key와 prompt의 SSRF/credential egress를 안전하게 제한할 수 없다. |
+
+### 결과
+
+- §19.2가 DD-31 및 §19.1과 충돌하는 계약을 대체한다.
+- 기존 v1.2 완료/PASS 표기는 모든 remediation gate 통과 전까지 사용하지 않는다.
+- 스키마 migration과 frontend/backend public contract 변경이 동반되며, 회귀 테스트와 문서가 같은 작업 단위에서 갱신된다.
+
+---
+
+## DD-33: Turn 6 causality, pagination, agency 경계 보강
+
+### 상태
+
+Accepted implementation contract — report 6은 당시 독립 HOLD, report 7은 후속 coder remediation evidence로 보존한다. 현재 판정은 고정된 이 번호들이 아니라 `docs/audit/`의 가장 높은 번호 독립 read-only 보고서가 지배한다.
+
+### 결정
+
+1. session coordinator의 임계구역은 user message 저장 이전에 시작하고 post-turn 종료 뒤 끝난다. 이 버전은 단일 worker만 지원한다.
+2. WebSocket rate는 session 전체 연결에서 합산하고 capability는 handshake 1회용이다.
+3. player commitment는 user 원문의 완전한 선언 절 exact span만 허용한다. semantic 추측은 하지 않는다.
+4. analyzer history/prompt는 각각 64 KiB/256 KiB hard cap을 적용한다.
+5. session history는 cursor pagination(기본 50, 최대 100, page content 2 MiB)과 snapshot on-demand를 사용한다. UI DOM은 500 message bubble로 제한한다.
+6. Provider kind transition은 credential orphan을 피하기 위해 금지한다.
+7. 외부 model option은 HTML 문자열이 아니라 DOM `Option.value/textContent`로 생성한다.
+
+### 결과
+
+- Turn 5 PASS는 역사적 coder claim, Turn 6 HOLD는 당시 독립 판정으로 보존한다. 어느 쪽도 영구적인 최신 판정으로 취급하지 않는다.
+- 위 계약과 결정적 regression이 모두 통과하기 전 제품 문서에서 PASS를 선언하지 않는다.
+
+---
+
+## DD-34: Turn 8 legacy message preview와 indexed hot path
+
+### 상태
+
+Accepted implementation contract — report 8은 당시 독립 HOLD, report 9는 coder remediation evidence다. 2026-08-29 기준 독립 report 10은 아래 기능 결정을 Verified로 확인했지만 FIN-F019/XPF-F003 때문에 전체 판정은 HOLD다.
+
+### 결정
+
+1. legacy oversized message는 DB에서 수정하지 않고 query 단계에서 message당 256 KiB BLOB prefix, page 단계에서 총 2 MiB와 진단 필드를 반환한다.
+2. session page는 snapshot과 oversized 원문 download를 제공하지 않는다. 원문 보존/내보내기는 별도 기능 범위다.
+3. recent/page 정렬은 `(session_id, created_at, id)`, role count는 `(session_id, role)` composite index를 사용한다.
+4. 구조적 gate는 EXPLAIN의 named index search/no temp sort이며, 100,000-message 100 ms 기준은 환경 회귀 경보다.
+
+### 감사 provenance
+
+- coder가 작성한 remediation/verification evidence는 스스로 독립 verdict로 승격되지 않는다.
+- 각 시점의 전체 판정은 `docs/audit/`에서 가장 높은 번호로 존재하는 독립 read-only 보고서가 지배한다.
+- 문서에 특정 report 번호를 적을 때는 “당시” 또는 기준일이 있는 snapshot으로만 표현하며, 더 높은 번호의 독립 보고서가 생성되면 자동으로 대체되는 계보다.
+- 현재 문서 복구는 coder 작업이므로 전체 HOLD 해제는 다음 numbered 독립 read-only re-audit에서만 가능하다.

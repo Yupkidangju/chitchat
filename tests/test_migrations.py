@@ -10,12 +10,18 @@
 
 from __future__ import annotations
 
+import json
+import importlib.util
 import sqlite3
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+import zstandard as zstd
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect
 
+from chitchat.db import migrations as migration_module
 from chitchat.db.migrations import run_migrations
 
 
@@ -53,6 +59,11 @@ class TestMigrationScenarios:
         assert "lorebooks" in tables
         assert "worldbooks" in tables
         assert "alembic_version" in tables
+        message_indexes = {index["name"] for index in insp.get_indexes("chat_messages")}
+        assert {
+            "ix_chat_messages_session_created_id",
+            "ix_chat_messages_session_role",
+        }.issubset(message_indexes)
 
         # 검증: v0.2 확장 필드가 존재하는지 확인
         cols = {c["name"] for c in insp.get_columns("ai_personas")}
@@ -61,7 +72,7 @@ class TestMigrationScenarios:
             assert expected in cols, f"v0.2 확장 필드 '{expected}'가 누락됨"
         engine.dispose()
 
-    def test_v01_db_upgrade(self, tmp_db: tuple) -> None:
+    def test_incomplete_v01_db_fails_closed(self, tmp_db: tuple) -> None:
         """시나리오 2: v0.1 DB (테이블 있음, alembic_version 없음, v0.2 컬럼 없음).
 
         v0.1 상태를 재현한 뒤, run_migrations()가 v0.2 컬럼을 추가하는지 확인한다.
@@ -80,6 +91,24 @@ class TestMigrationScenarios:
             restrictions TEXT NOT NULL,
             enabled INTEGER NOT NULL
         )""")
+        conn.execute("""CREATE TABLE chat_sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            chat_profile_id TEXT NOT NULL,
+            user_persona_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        conn.execute("""CREATE TABLE chat_messages (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            prompt_snapshot_json TEXT,
+            token_estimate INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        )""")
         # 기존 데이터 삽입 (server_default 검증용)
         conn.execute(
             "INSERT INTO ai_personas (id, name, role_name, personality, "
@@ -90,25 +119,10 @@ class TestMigrationScenarios:
         conn.close()
 
         # [v1.0.0] db_path를 직접 전달
-        run_migrations(db_path)
+        with pytest.raises(RuntimeError, match="초기 테이블 누락"):
+            run_migrations(db_path)
 
-        # 검증: v0.2 확장 필드가 추가되었는지 확인
-        engine = make_engine()
-        insp = inspect(engine)
-        cols = {c["name"] for c in insp.get_columns("ai_personas")}
-        for expected in ("age", "gender", "appearance", "backstory",
-                         "relationships", "skills", "interests", "weaknesses"):
-            assert expected in cols, f"v0.2 확장 필드 '{expected}'가 추가되지 않음"
-
-        # 검증: 기존 행의 v0.2 필드가 빈 문자열(server_default)로 설정되었는지 확인
-        with engine.connect() as c:
-            row = c.execute(text("SELECT age, gender FROM ai_personas WHERE id='p1'")).fetchone()
-            assert row is not None
-            assert row[0] == ""  # server_default="" 적용 확인
-            assert row[1] == ""
-        engine.dispose()
-
-    def test_partial_db_recovery(self, tmp_db: tuple) -> None:
+    def test_partial_db_fails_closed(self, tmp_db: tuple) -> None:
         """시나리오 3: Partial DB (v0.2 컬럼이 이미 존재하지만 alembic_version 없음).
 
         이전 실패 실행(create_all)으로 14개 컬럼이 이미 있지만
@@ -150,13 +164,8 @@ class TestMigrationScenarios:
         conn.close()
 
         # [v1.0.0] db_path를 직접 전달
-        run_migrations(db_path)
-
-        # 검증: alembic_version이 head로 스탬프되었는지 확인
-        engine = make_engine()
-        insp = inspect(engine)
-        assert "alembic_version" in insp.get_table_names()
-        engine.dispose()
+        with pytest.raises(RuntimeError, match="초기 테이블 누락"):
+            run_migrations(db_path)
 
     def test_idempotent_migration(self, tmp_db: tuple) -> None:
         """run_migrations()를 두 번 연속 호출해도 에러가 발생하지 않는지 확인한다."""
@@ -170,4 +179,135 @@ class TestMigrationScenarios:
         engine = make_engine()
         insp = inspect(engine)
         assert "ai_personas" in insp.get_table_names()
+        engine.dispose()
+
+    def test_legacy_persona_and_prompt_order_are_mapped_by_id(self, tmp_db: tuple) -> None:
+        db_path, _ = tmp_db
+        cfg = Config(str(migration_module._ALEMBIC_INI))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+        cfg.set_main_option("script_location", str(migration_module._ALEMBIC_DIR))
+        command.upgrade(cfg, "a1c6a13881f4")
+
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO provider_profiles VALUES "
+            "('prov_1','P','gemini',NULL,NULL,1,60,'now','now')"
+        )
+        conn.execute(
+            "INSERT INTO model_profiles VALUES ('mp_1','M','prov_1','m','{}','now','now')"
+        )
+        conn.execute("INSERT INTO user_personas VALUES ('up_1','U','D','','',1)")
+        conn.execute(
+            "INSERT INTO persona_cards VALUES "
+            "('pc_mira','미라','','','관리자','grounded','신뢰와 경계','{}',NULL,1,'now','now')"
+        )
+        conn.execute(
+            "INSERT INTO chat_profiles VALUES "
+            "('cp_1','C','mp_1','[\"pc_mira\"]','[]','[]',"
+            "'[\"system_base\",\"dynamic_state\",\"chat_history\",\"user_message\"]',"
+            "'system','now','now')"
+        )
+        conn.execute(
+            "INSERT INTO chat_sessions VALUES ('cs_1','S','cp_1','up_1','active','now','now')"
+        )
+        legacy_blob = zstd.ZstdCompressor().compress(json.dumps({
+            "character_id": "pc_mira", "session_id": "cs_1",
+        }).encode("utf-8"))
+        conn.execute(
+            "INSERT INTO dynamic_states VALUES ('ds_1','pc_mira','cs_1',?,1,0,'now')",
+            (legacy_blob,),
+        )
+        conn.commit()
+        conn.close()
+
+        run_migrations(db_path)
+
+        conn = sqlite3.connect(str(db_path))
+        mapped_ids = json.loads(conn.execute(
+            "SELECT ai_persona_ids_json FROM chat_profiles WHERE id='cp_1'"
+        ).fetchone()[0])
+        dynamic_id = conn.execute(
+            "SELECT character_id FROM dynamic_states WHERE id='ds_1'"
+        ).fetchone()[0]
+        migrated_blob = conn.execute(
+            "SELECT state_blob FROM dynamic_states WHERE id='ds_1'"
+        ).fetchone()[0]
+        order = json.loads(conn.execute(
+            "SELECT prompt_order_json FROM chat_profiles WHERE id='cp_1'"
+        ).fetchone()[0])
+        fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+        conn.close()
+
+        assert mapped_ids == ["ai_legacy_mira"]
+        assert dynamic_id == "ai_legacy_mira"
+        migrated_payload = json.loads(zstd.ZstdDecompressor().decompress(migrated_blob))
+        assert migrated_payload["character_id"] == "ai_legacy_mira"
+        assert all(isinstance(item, dict) for item in order)
+        assert {item["kind"] for item in order} == {
+            "system_base", "ai_persona", "worldbook", "lorebook",
+            "user_persona", "chat_history", "current_input",
+        }
+        assert fk_errors == []
+
+    def test_corrupt_legacy_dynamic_blob_fails_closed(self) -> None:
+        migration_path = (
+            Path(__file__).resolve().parent.parent
+            / "alembic/versions/b41f0c8e2d90_remediate_turn_state_integrity.py"
+        )
+        spec = importlib.util.spec_from_file_location("turn6_migration", migration_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with pytest.raises(RuntimeError, match="손상"):
+            module._rewrite_dynamic_blob(
+                b"not-zstd", "pc_bad", "ai_legacy_bad", "cs_bad",
+            )
+
+    def test_corrupt_legacy_blob_stops_before_schema_mutation(self, tmp_db: tuple) -> None:
+        db_path, _ = tmp_db
+        cfg = Config(str(migration_module._ALEMBIC_INI))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+        cfg.set_main_option("script_location", str(migration_module._ALEMBIC_DIR))
+        command.upgrade(cfg, "a1c6a13881f4")
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO persona_cards VALUES "
+            "('pc_bad','Bad','','','NPC','grounded','','{}',NULL,1,'now','now')"
+        )
+        conn.execute(
+            "INSERT INTO dynamic_states VALUES "
+            "('ds_bad','pc_bad','cs_missing',X'00',1,0,'now')"
+        )
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(RuntimeError, match="손상"):
+            run_migrations(db_path)
+
+        conn = sqlite3.connect(str(db_path))
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_personas)")}
+        revision = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        conn.close()
+        assert "source_persona_json" not in columns
+        assert revision == "a1c6a13881f4"
+
+    def test_b41_database_upgrades_message_indexes(self, tmp_db: tuple) -> None:
+        db_path, make_engine = tmp_db
+        cfg = Config(str(migration_module._ALEMBIC_INI))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+        cfg.set_main_option("script_location", str(migration_module._ALEMBIC_DIR))
+        command.upgrade(cfg, "b41f0c8e2d90")
+        engine = make_engine()
+        before = {index["name"] for index in inspect(engine).get_indexes("chat_messages")}
+        assert "ix_chat_messages_session_created_id" not in before
+        engine.dispose()
+
+        run_migrations(db_path)
+
+        engine = make_engine()
+        after = {index["name"] for index in inspect(engine).get_indexes("chat_messages")}
+        assert {
+            "ix_chat_messages_session_created_id",
+            "ix_chat_messages_session_role",
+        }.issubset(after)
         engine.dispose()

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "run_directory": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1",
+  "reports": [
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_01_organic_contract.md",
+      "sha256": "9fdfb5c9fb84a1571f6d500ec64ae5c39efeef907f65bb524e0bec25073b66b3",
+      "size": 36326,
+      "sealed_at_utc": "2026-08-28T09:23:04.141169+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_02_context_lifecycle.md",
+      "sha256": "f95b2c176dc851ec52388a7a14d854e9d625849328212294602ef85e087c0a6c",
+      "size": 46916,
+      "sealed_at_utc": "2026-08-28T09:09:00.011558+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_03_runtime_integrity.md",
+      "sha256": "5613e6c9ce0c161bdd1fe04c83b0dfba521d65a3c30ed6a98c65820a8ceefc7e",
+      "size": 42168,
+      "sealed_at_utc": "2026-08-28T09:19:37.309756+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/1/sub_audit_04_security_resilience.md",
+      "sha256": "84352b5bc8284a1f5073637c36c61a0e871640f439afe87830e27de02ef24174",
+      "size": 35364,
+      "sealed_at_utc": "2026-08-28T09:19:24.634709+00:00"
+    }
+  ],
+  "missing_source_reports": [],
+  "finalized_at_utc": "2026-08-28T09:23:18.203001+00:00"
+}

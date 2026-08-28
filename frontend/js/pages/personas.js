@@ -6,7 +6,7 @@
 // - 편집 모달: 섹션별 접이식 UI + JSON 원문 편집 토글 (C안 하이브리드)
 // - 카드 클릭 시 상세 보기 + 편집 기능
 
-import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
 
 /**
  * 페르소나 페이지를 렌더링한다.
@@ -186,10 +186,7 @@ async function showVibeFillForm() {
     const modelSelect = document.getElementById('vf-model');
     const updateModels = () => {
       const models = providerModels[provSelect.value] || [];
-      modelSelect.innerHTML = models.length === 0
-        ? '<option value="">모델 없음</option>'
-        // [v1.1.3] ModelCacheResponse 필드명: model_id, display_name
-        : models.map(m => `<option value="${m.model_id}">${escapeHtml(m.display_name || m.model_id)}</option>`).join('');
+      populateModelSelect(modelSelect, models);
     };
     provSelect.addEventListener('change', updateModels);
     if (providers.length > 0) updateModels();
@@ -484,5 +481,4 @@ function collectSectionsData(originalData) {
 
   return result;
 }
-
 

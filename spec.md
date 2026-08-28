@@ -1,8 +1,8 @@
-# chitchat Implementation Spec (v1.0)
+# chitchat Implementation Spec (v1.1.3)
 
 ## 0. 전역 문서 규칙
 
-- 문서 버전: `v1.0`
+- 문서 버전: `v1.1.3`
 - 프로젝트명: `chitchat`
 - 문서 상태: Initial Specification & Implementation Entry
 - 문서 우선순위: 코드보다 문서가 우선이다.
@@ -58,7 +58,7 @@
 | Realtime | WebSocket (스트리밍 채팅) |
 | Storage | SQLite local file |
 | Compression | ZSTD (동적 상태 blob) |
-| Secrets | OS keyring via `keyring` |
+| Secrets | 홈 폴더 앱 데이터의 로컬 암호화 저장소 |
 | Supported Providers | Gemini, OpenRouter, LM Studio |
 | Persona System | VibeSmith 9-Section Dynamic Persona |
 | License posture | RisuAI code, UI, assets, text, schema를 복제하지 않는 독립 구현 |
@@ -96,7 +96,7 @@ MVP는 아래 10개 검증을 통과해야 완료로 본다.
 | SC-04 | OpenRouter 모델 목록 로딩 가능 | 실제 API 또는 mock provider 테스트 |
 | SC-05 | LM Studio `/v1/models` 로딩 가능 | 로컬 서버 또는 mock provider 테스트 |
 | SC-06a | 모델 capability `supported_parameters` 집합이 도메인 객체에 정의됨 | unit test (v1.0 완료) |
-| SC-06b | 미지원 파라미터를 UI에서 동적으로 숨김 | 수동 UI (v2 로드맵 — 현재 자유 JSON 입력 제공) |
+| SC-06b | 미지원 파라미터를 UI에서 동적으로 숨김 | v2 로드맵으로 이연 (현재 릴리즈는 자유 JSON 입력 fallback 및 API 검증 제공) |
 | SC-07 | 로어북 키워드가 최근 8개 메시지에서 매칭됨 | unit test |
 | SC-08 | PromptOrder 변경 시 최종 프롬프트 순서가 변경됨 | unit test |
 | SC-09 | 스트리밍 중 Stop 버튼으로 취소 가능 | 수동 UI + service test |
@@ -134,7 +134,7 @@ MVP는 아래 10개 검증을 통과해야 완료로 본다.
 - SQLAlchemy 2.0 라인을 사용하고 Alembic으로 마이그레이션을 관리한다.
 - Pydantic v2 라인을 사용해 경계 타입을 검증한다.
 - HTTPX는 sync/async API를 제공하므로 streaming Provider Adapter에 사용한다.
-- `keyring`은 시스템 키링 접근 라이브러리로 API Key 평문 저장을 피한다.
+- `cryptography`의 Fernet 대칭 암호화를 사용해 API Key 평문 저장을 피한다. 복호화 키는 앱 데이터 디렉토리의 `secrets/local_secret.key`에 보관하므로, 같은 OS 사용자 계정으로 홈 폴더 파일을 읽을 수 있는 공격자까지 방어하는 모델은 아니다. (Windows 등 `os.name != "posix"` 환경의 chmod 권한 제어 실패는 경고 로그를 남기고 기동을 계속하는 소프트 페일로 우회 처리하며, 급작스러운 전원 손실에 대비한 디스크 fsync 강제 플러싱 및 자체 백업/복구 경계는 명세 수준에서 보장하지 않고 공식 수용된 위험(Accepted Risk)으로 취급한다. macOS를 포함한 POSIX 환경은 soft-fail 대상에서 제외되어 하드 페일 정책을 따르며, 세부 위험 정보는 [DESIGN_DECISIONS.md](file:///home/eunho1/Projects/python/chitchat/DESIGN_DECISIONS.md) DD-30에 따른다.)
 
 ### 3.2 동결된 의존성 정책
 
@@ -143,7 +143,7 @@ MVP는 아래 10개 검증을 통과해야 완료로 본다.
 ```toml
 [project]
 name = "chitchat"
-version = "1.0.0"
+version = "1.1.3"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",
@@ -153,7 +153,7 @@ dependencies = [
   "pydantic>=2.12,<3",
   "pydantic-settings>=2.7,<3",
   "httpx>=0.28,<0.29",
-  "keyring>=25.7,<26",
+  "cryptography>=45,<50",
   "google-genai>=1.73,<2",
   "zstandard>=0.23,<1",
 ]
@@ -195,7 +195,7 @@ backups/
 | D-02 | UI toolkit | FastAPI 백엔드 + Vanilla HTML/CSS/JS SPA (DD-15에서 PySide6 대체) |
 | D-03 | Storage | SQLite + SQLAlchemy ORM |
 | D-04 | Migration | Alembic |
-| D-05 | Secrets | OS keyring; DB에는 `secret_ref`만 저장 |
+| D-05 | Secrets | 홈 폴더 앱 데이터의 로컬 암호화 저장소; DB에는 `secret_ref`만 저장 |
 | D-06 | Provider boundary | `ChatProvider` Protocol |
 | D-07 | Model capability | Provider 응답을 `ModelCapability`로 정규화 |
 | D-08 | Prompt assembly | `PromptOrderItem` 목록에 따라 블록 조합 |
@@ -221,7 +221,7 @@ chitchat v1.0
 │  └─ LorebookMatcher (키워드 매칭)
 ├─ Provider Layer: Gemini/OpenRouter/LM Studio adapters
 ├─ Persistence Layer: SQLite + SQLAlchemy + ZSTD (동적 상태)
-├─ Secret Layer: keyring wrapper
+├─ Secret Layer: local encrypted secret store
 └─ Frontend: HTML/CSS/JS SPA (별도 static serve)
 ```
 
@@ -233,7 +233,7 @@ frontend(JS) -> API(FastAPI) -> services -> repositories/domain/providers/secret
 domain -> no dependency on api/db/provider implementation
 providers -> domain contracts + httpx/google-genai only
 db -> SQLAlchemy only
-secrets -> keyring only
+secrets -> encrypted file store only
 ```
 
 #### 5.1.1 FastAPI 의존성 주입 규칙 (v1.1.1)
@@ -277,8 +277,8 @@ main.py
 → create FastAPI app
 → load Settings / UserPreferences
 → ensure app data directory
+→ run_migrations(db_path)
 → create SQLite engine
-→ run_migrations(engine)
 → create RepositoryRegistry
 → create ProviderRegistry
 → create ServiceRegistry
@@ -802,6 +802,7 @@ Unique index: `(provider_profile_id, model_id)`.
 | skills | TEXT | NOT NULL, default="" | 특기/능력 |
 | interests | TEXT | NOT NULL, default="" | 취미/관심사 |
 | weaknesses | TEXT | NOT NULL, default="" | 약점/두려움 |
+| source_persona_json | TEXT | NOT NULL, default="{}" | VibeSmith 9섹션 원문 JSON; canonical AIPersona와 함께 보존 |
 
 #### `lorebooks`, `lore_entries`, `worldbooks`, `world_entries`
 
@@ -901,7 +902,7 @@ Mapping:
 | `supported_parameters` | `supported_parameters` |
 | full item | `raw` |
 
-If `supported_parameters` does not include a parameter, the corresponding UI control must be hidden.
+If `supported_parameters` does not include a parameter, the corresponding UI control must be hidden. (v2 로드맵 대상 - 현재 v1 릴리즈에서는 자유 JSON 입력 fallback 및 API Pydantic 검증으로 대체 제공함)
 
 ### 10.3 LM Studio
 
@@ -1065,6 +1066,8 @@ def match_lore_entries(lorebooks, recent_messages, current_message):
 ```
 
 ### 12.5 컨텍스트 예산 알고리즘
+
+`estimate_tokens()`의 문자 4개/토큰 계산은 MVP의 deterministic scheduling estimate이며 실제 Provider tokenizer의 hard guarantee가 아니다. 한국어 등에서 오차가 있을 수 있으므로 UTF-8 byte hard cap, Provider 오류의 fail-safe 처리, 실제 usage 관측을 함께 사용한다.
 
 ```python
 def estimate_tokens(text: str) -> int:
@@ -1345,7 +1348,7 @@ Rules:
 | Screen | CTA | Enabled Condition | Effect |
 |---|---|---|---|
 | ProviderPage | Save Provider | name + provider_kind valid | DB upsert provider |
-| ProviderPage | Save Key | Gemini/OpenRouter only and key non-empty | keyring set password |
+| ProviderPage | Save Key | Gemini/OpenRouter only and key non-empty | local encrypted secret store write |
 | ProviderPage | Test Connection | provider saved; secret exists if required | call `validate_connection` |
 | ProviderPage | Fetch Models | last health ok | populate `model_cache` |
 | ModelProfilePage | Save Profile | capability loaded and settings valid | DB insert/update |
@@ -1369,9 +1372,18 @@ Rules:
 
 - API Key never appears in SQLite.
 - `ProviderProfile.secret_ref` is the only DB reference.
-- Keyring service name format: `chitchat:{provider_profile_id}`.
-- Keyring username format: provider kind, e.g. `gemini`, `openrouter`.
+- Secret ref format: `chitchat:{provider_profile_id}`.
+- Encrypted store path: `{app_data_dir}/secrets/secret_store.json`.
+- Local decrypt key path: `{app_data_dir}/secrets/local_secret.key`.
+- 마스터 패스워드 없는 자동 복호화를 위해 로컬 키 파일을 함께 저장한다. 이는 평문 저장 방지와 OS keyring 의존 제거를 위한 절충안이며, 같은 사용자 계정 권한을 획득한 공격자까지 방어하지 않는다.
+- **[v1.1.3 추가]** read-modify-write 동시성 보호를 위해 스레드/파일 락(lock)을 도입하여 저장소 수정 작업의 원자성을 보장한다.
+- **[v1.1.3 추가] keyring 업그레이드 정책**: 이전 버전 사용자 중 DB에 `secret_ref`가 있으나 로컬 저장소에 키 데이터가 없는 경우(Stale Secret Reference), 조용히 실패하는 대신 "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다."라는 에러 상태 진단을 서비스 레이어에서 제공하고 사용자가 API Key를 재입력하도록 유도한다.
 - Export never includes secrets.
+
+### 16.1b CORS 보안 범위의 실질적 한계
+
+- CORS 정책은 브라우저 스크립트에서의 비허용 Origin 응답 노출을 방지하는 클라이언트 측 보안 제약이다.
+- 서버 측의 모든 악의적인 curl/비브라우저 요청을 원천적으로 차단하는 보안 방화벽이 아니므로, 실질적인 경계 구성은 Uvicorn의 loopback 바인딩(`127.0.0.1`)을 통한 로컬 전용 외부 인터페이스 노출 제한이 결합되어 동작한다.
 
 ### 16.2 RisuAI 참조 경계
 
@@ -1412,7 +1424,7 @@ unless the user gives explicit text approval in the current conversation.
 | Phase | Goal | Required Tests |
 |---|---|---|
 | P0 | 문서와 프로젝트 스캐폴딩 | docs exist, package imports |
-| P1 | DB, settings, keyring wrapper | repository tests |
+| P1 | DB, settings, local encrypted secret store | repository tests |
 | P2 | Provider adapters and model cache | capability mapper tests |
 | P3 | Profile CRUD screens | UI smoke tests |
 | P4 | Prompt assembly, lore matching | prompt/lore unit tests |
@@ -1468,10 +1480,431 @@ chitchat.spec
 | Provider model metadata shape changes | model settings UI mismatch | raw metadata stored, mapper unit tests |
 | LM Studio token limits unavailable | bad token budget estimate | fixed defaults and warning banner |
 | 브라우저 호환성 차이 | CSS 변수/WebSocket 미지원 브라우저 | 모던 브라우저 권장 (Chrome, Firefox, Edge) |
-| Keyring backend unavailable on Linux | cannot save keys | show error and document SecretService requirement |
+| 로컬 secret 저장소 파일 손상 또는 권한 오류 | cannot save/read keys | show error and ask user to inspect `{app_data_dir}/secrets` |
 | OpenRouter provider parameter names change | hidden/invalid controls | supported_parameters used as source of truth |
 | Gemini model alias deprecation | model id failure | model cache refresh and error banner |
 | Large chat history slows UI | bad UX | history trimming and prompt preview char limit |
+
+---
+
+## 19.1 v1.2.0 계획: 턴 결과 및 장면 상태 영속화
+
+> 상태: **기능 remediation Verified, 전체 audit gate HOLD** — `docs/audit/audit_report_9.md`는 coder remediation evidence이며, 2026-08-29 기준 독립 report 10은 FIN-F005/FIN-F012를 Verified로 유지하면서 FIN-F019/XPF-F003 문서 provenance 복구 전까지 HOLD로 판정했다.
+>
+> 목표 버전: `v1.2.0`
+>
+> 구현 기준: `AI_IMPLEMENTATION_DOC_STANDARD.md`
+>
+> 권위 순서: 이 절의 계약 → DD-31 → `designs.md` → `implementation_summary.md` → `audit_roadmap.md`
+
+### 19.1.1 목표
+
+사용자 입력이 있을 때만 세계가 한 턴 진행되는 현재 RP 구조를 유지하면서, 각 턴에서 확정된 결과와 현재 장면의 변화를 구조화하고 영속화한다.
+
+구현 완료 시 다음이 가능해야 한다.
+
+1. assistant 메시지마다 최대 하나의 `TurnResult`가 연결된다.
+2. 세션마다 정확히 하나의 현재 `SceneState`가 존재한다.
+3. AI는 전체 장면을 덮어쓰지 않고 검증된 `SceneStatePatch`만 제안한다.
+4. 사용자가 선언하지 않은 행동·감정·동의·이동은 확정 사실로 기록되지 않는다.
+5. 후처리 분석 실패 시 assistant 메시지와 SceneState는 보존된다. DynamicState는 기존 키워드 fallback이 감지한 변화만 허용한다.
+6. 다음 턴 프롬프트는 최신 SceneState를 읽는다.
+
+### 19.1.2 비목표
+
+- 사용자 입력이 없는 동안의 실시간/백그라운드 세계 진행
+- 월드맵, 이동 거리, 경제, 인벤토리, 전투 및 주사위 규칙
+- 세션 간 공유 세계 상태
+- 캐릭터별 비밀 지식 그래프
+- 과거 대화 전체 자동 역분석
+- SceneState 수동 편집, 타임라인 분기, 롤백
+- 사용자 행동의 성공/실패를 능력치로 판정하는 게임 규칙
+
+### 19.1.3 동결된 핵심 결정
+
+| ID | 결정 |
+|---|---|
+| TR-D01 | 세계는 사용자 메시지가 저장될 때만 한 턴 진행한다. |
+| TR-D02 | 사용자에게 보여줄 RP 응답과 구조화 후처리 분석은 분리한다. |
+| TR-D03 | 기존 동적 상태 분석을 확장한 단일 후처리 LLM 호출에서 턴·장면·캐릭터 변경 후보를 함께 생성한다. |
+| TR-D04 | assistant 메시지는 스트리밍 성공 직후 먼저 저장한다. 후처리 실패는 대화 실패로 변환하지 않는다. |
+| TR-D05 | SceneState 및 DynamicState 갱신과 TurnResult 저장은 하나의 DB 트랜잭션으로 적용한다. 부분 적용은 금지한다. |
+| TR-D06 | TurnResult는 append-only다. 같은 assistant 메시지에 두 번째 결과를 insert하면 충돌로 거부한다. |
+| TR-D07 | SceneState는 세션 생성 시 기본값으로 생성하고 세션당 1행만 허용한다. |
+| TR-D08 | 기존 세션 migration 시 기본 SceneState를 backfill하며 과거 메시지에서 사실을 추론하지 않는다. |
+| TR-D09 | 초기 UI는 조회 전용 Inspector만 제공한다. retry와 수동 편집 CTA는 v1.2.0 범위 밖이다. |
+
+### 19.1.4 타입 계약
+
+모든 Pydantic 모델은 `ConfigDict(extra="forbid")`를 사용한다.
+
+```python
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field
+
+PrimitiveFlag = str | int | bool
+
+class SceneState(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=80)
+    location: str = Field(default="", max_length=200)
+    time_label: str = Field(default="", max_length=100)
+    present_character_ids: list[str] = Field(default_factory=list, max_length=32)
+    situation_summary: str = Field(default="", max_length=2000)
+    active_events: list[str] = Field(default_factory=list, max_length=32)
+    scene_flags: dict[str, PrimitiveFlag] = Field(default_factory=dict)
+    revision: int = Field(default=1, ge=1)
+    updated_turn: int = Field(default=0, ge=0)
+    updated_at_iso: str = ""
+
+class SceneStatePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1)
+    location: str | None = Field(default=None, max_length=200)
+    time_label: str | None = Field(default=None, max_length=100)
+    situation_summary: str | None = Field(default=None, max_length=2000)
+    characters_entered: list[str] = Field(default_factory=list, max_length=16)
+    characters_left: list[str] = Field(default_factory=list, max_length=16)
+    events_added: list[str] = Field(default_factory=list, max_length=16)
+    events_resolved: list[str] = Field(default_factory=list, max_length=16)
+    flags_set: dict[str, PrimitiveFlag] = Field(default_factory=dict)
+    flags_removed: list[str] = Field(default_factory=list, max_length=32)
+
+TurnOutcome = Literal[
+    "dialogue",
+    "action_succeeded",
+    "action_partially_succeeded",
+    "action_failed",
+    "observation",
+    "scene_transition",
+    "no_state_change",
+]
+AnalysisStatus = Literal["applied", "no_change", "failed"]
+DynamicStateMode = Literal["ai", "keyword_fallback", "unchanged"]
+
+class TurnResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=80)
+    user_message_id: str = Field(min_length=1, max_length=80)
+    assistant_message_id: str = Field(min_length=1, max_length=80)
+    turn_number: int = Field(ge=1)
+    summary: str = Field(max_length=1000)
+    outcome: TurnOutcome
+    player_commitments: list[str] = Field(default_factory=list, max_length=16)
+    npc_actions: list[str] = Field(default_factory=list, max_length=16)
+    established_facts: list[str] = Field(default_factory=list, max_length=16)
+    unresolved_hooks: list[str] = Field(default_factory=list, max_length=16)
+    scene_patch: SceneStatePatch | None = None
+    analysis_status: AnalysisStatus
+    analysis_error: str | None = Field(default=None, max_length=1000)
+    dynamic_state_mode: DynamicStateMode
+```
+
+추가 불변식:
+
+- 모든 문자열 배열 원소는 공백 제거 후 `1..500`자다.
+- 배열은 입력 순서를 보존하며 중복을 허용하지 않는다.
+- `scene_flags`와 `flags_set`은 최대 64개 키를 허용한다.
+- flag 키는 정규식 `^[a-z][a-z0-9_]{0,63}$`을 만족한다.
+- 문자열 flag 값은 최대 500자다. float, list, dict, null은 허용하지 않는다.
+- `characters_entered`와 `characters_left`의 교집합은 비어 있어야 한다.
+- `events_added`와 `events_resolved`의 교집합은 비어 있어야 한다.
+- `flags_set.keys()`와 `flags_removed`의 교집합은 비어 있어야 한다.
+- `analysis_status="applied"`이면 비어 있지 않은 `scene_patch`가 필요하다.
+- `analysis_status="no_change"`이면 `scene_patch=None`, `analysis_error=None`이어야 한다.
+- `analysis_status="failed"`이면 `scene_patch=None`, `analysis_error`가 필요하다.
+- `dynamic_state_mode="keyword_fallback"`은 구조화 AI 분석 실패 후 기존 `_keyword_fallback_analysis()`가 실행된 경우에만 사용한다.
+
+### 19.1.5 SceneStatePatch 적용 규칙
+
+적용 순서는 고정한다.
+
+1. `expected_revision == current.revision` 검증
+2. ID/중복/길이/flag 검증
+3. `location`, `time_label`, `situation_summary`의 non-null 필드 교체
+4. `characters_left` 제거 후 `characters_entered` 추가
+5. `events_resolved` 제거 후 `events_added` 추가
+6. `flags_removed` 제거 후 `flags_set` 적용
+7. 실제 값이 하나 이상 바뀌었는지 검증
+8. `revision += 1`, `updated_turn = turn_number`, `updated_at_iso = UTC now`
+
+거부 조건:
+
+- revision 불일치
+- 허용된 ChatProfile의 AI persona에 없는 character ID
+- 현재 장면에 없는 character를 퇴장 처리
+- 이미 존재하는 character를 재입장 처리
+- 현재 active_events에 없는 event를 해결 처리
+- 결과적으로 아무 값도 바뀌지 않는 `applied` patch
+
+### 19.1.6 플레이어 주도권 정책
+
+후처리 분석 프롬프트는 다음을 강제한다.
+
+- `player_commitments`에는 현재 user 메시지가 명시적으로 선언한 행동과 확정 서술만 기록한다.
+- “하려 한다”, “해볼까”, “아마”, 질문, 조건문은 확정 행동이 아니다.
+- assistant가 제안한 플레이어의 감정·생각·동의·이동은 기록하지 않는다.
+- NPC 대사는 그 NPC의 주장이다. narrator가 확정하거나 상태 변화로 검증되지 않으면 `established_facts`에 넣지 않는다.
+- 미래 예고와 선택지는 `unresolved_hooks`에는 들어갈 수 있지만 scene flag로 확정하지 않는다.
+
+### 19.1.7 후처리 상태 전이
+
+```txt
+assistant_message_saved
+  -> post_turn_analyzing
+      -> applied: TurnResult insert + SceneState revision 증가 + DynamicState 갱신
+      -> no_change: TurnResult insert, SceneState/DynamicState 변경 없음
+      -> failed: failed TurnResult insert, SceneState 변경 없음,
+                 기존 keyword fallback이 감지한 경우에만 DynamicState 변경
+```
+
+- 분석 timeout: `30초`
+- JSON repair 재시도: `0회`
+- Provider 재호출: `0회`
+- 분석 temperature: Provider가 지원하면 `0.1`, 미지원이면 Provider 기본값
+- 분석 max output: `2048 tokens`
+- 후처리 실패는 WebSocket `error` 이벤트를 발생시키지 않는다.
+- 구조화 분석 실패 시 기존 `_keyword_fallback_analysis()`를 유지한다. fallback 결과와 failed TurnResult는 같은 transaction에서 저장한다.
+
+### 19.1.8 저장 계약
+
+```txt
+scene_states
+- id TEXT PK                 # scene_<ULID>
+- session_id TEXT UNIQUE FK  # chat_sessions.id, cascade delete
+- state_blob BLOB NOT NULL   # SceneState JSON의 ZSTD 압축
+- revision INTEGER NOT NULL DEFAULT 1
+- updated_turn INTEGER NOT NULL DEFAULT 0
+- updated_at TEXT NOT NULL
+
+turn_results
+- id TEXT PK                         # turn_<ULID>
+- session_id TEXT FK NOT NULL        # chat_sessions.id, cascade delete
+- user_message_id TEXT FK NOT NULL   # chat_messages.id
+- assistant_message_id TEXT UNIQUE FK NOT NULL
+- result_json TEXT NOT NULL           # TurnResult UTF-8 JSON
+- analysis_status TEXT NOT NULL
+- source_scene_revision INTEGER NOT NULL
+- applied_scene_revision INTEGER NULL
+- created_at TEXT NOT NULL
+```
+
+DB 트랜잭션 `apply_post_turn_result()`은 다음을 한 번에 수행한다.
+
+```python
+def apply_post_turn_result(
+    *,
+    turn_result: TurnResult,
+    next_scene_state: SceneState | None,
+    dynamic_state_updates: list[DynamicCharacterState],
+) -> None: ...
+```
+
+어느 insert/update라도 실패하면 전체 rollback한다. assistant 메시지는 이 트랜잭션 전에 이미 저장되므로 rollback 대상이 아니다.
+
+### 19.1.9 API 및 WebSocket 계약
+
+```python
+class SceneStateResponse(SceneState):
+    persisted: bool
+
+class TurnResultResponse(TurnResult):
+    id: str
+    source_scene_revision: int = Field(ge=1)
+    applied_scene_revision: int | None = Field(default=None, ge=1)
+    created_at_iso: str
+```
+
+`analysis_status="applied"`이면 `applied_scene_revision == source_scene_revision + 1`이다. `no_change` 또는 `failed`이면 `applied_scene_revision=None`이다.
+
+```txt
+GET /api/sessions/{session_id}/scene-state
+200 SceneStateResponse
+404 session 없음
+
+GET /api/messages/{message_id}/turn-result
+200 TurnResultResponse
+404 message 없음 또는 해당 message에 TurnResult 없음
+```
+
+`SceneStateResponse`는 `SceneState` 필드와 `persisted: bool`을 포함한다. v1.2.0에서는 세션 생성/backfill로 항상 `persisted=true`여야 한다.
+
+WebSocket 완료 이벤트:
+
+```json
+{
+  "type": "done",
+  "content": "",
+  "usage": null,
+  "message_id": "msg_01...",
+  "turn_result_status": "applied",
+  "scene_revision": 4
+}
+```
+
+- `turn_result_status`: `applied | no_change | failed`
+- `scene_revision`: applied/no_change이면 현재 revision, failed이면 분석 전 revision
+- 기존 `type`, `content`, `usage`, `message_id` 필드는 변경하지 않는다.
+
+### 19.1.10 실데이터 기준
+
+초기 SceneState:
+
+```json
+{
+  "session_id": "sess_01JTURNDEMO00000000000000",
+  "location": "",
+  "time_label": "",
+  "present_character_ids": [],
+  "situation_summary": "",
+  "active_events": [],
+  "scene_flags": {},
+  "revision": 1,
+  "updated_turn": 0,
+  "updated_at_iso": "2026-07-12T00:00:00+00:00"
+}
+```
+
+장소 이동 턴의 patch:
+
+```json
+{
+  "expected_revision": 1,
+  "location": "비가 내리는 중앙역 대합실",
+  "time_label": "늦은 저녁",
+  "situation_summary": "사용자와 유나가 막차를 기다리며 대화를 시작했다.",
+  "characters_entered": ["persona_yuna"],
+  "characters_left": [],
+  "events_added": ["막차 운행 중단 안내가 방송됨"],
+  "events_resolved": [],
+  "flags_set": {"last_train_suspended": true},
+  "flags_removed": []
+}
+```
+
+대사만 있었던 턴:
+
+```json
+{
+  "session_id": "sess_01JTURNDEMO00000000000000",
+  "user_message_id": "msg_user_01",
+  "assistant_message_id": "msg_ai_01",
+  "turn_number": 2,
+  "summary": "사용자가 유나에게 오늘 기분을 물었고 유나가 조심스럽게 답했다.",
+  "outcome": "dialogue",
+  "player_commitments": [],
+  "npc_actions": ["유나가 오늘 긴장했다고 털어놓음"],
+  "established_facts": [],
+  "unresolved_hooks": ["유나가 긴장한 이유는 아직 공개되지 않음"],
+  "scene_patch": null,
+  "analysis_status": "no_change",
+  "analysis_error": null,
+  "dynamic_state_mode": "ai"
+}
+```
+
+### 19.1.11 수용 기준
+
+| ID | 기준 | 검증 |
+|---|---|---|
+| TR-SC01 | 세션 생성 시 revision 1 SceneState 생성 | repository/API test |
+| TR-SC02 | assistant 메시지당 TurnResult 최대 1개 | unique constraint test |
+| TR-SC03 | 장소 이동 patch 적용 시 revision 정확히 1 증가 | service test |
+| TR-SC04 | 순수 대사는 no_change로 저장 | analyzer fixture test |
+| TR-SC05 | 사용자가 선언하지 않은 행동은 player_commitments에서 거부 | policy fixture test |
+| TR-SC06 | invalid revision/character/event/flag patch는 전체 거부 | validator test |
+| TR-SC07 | 분석 실패 시 assistant 메시지 보존, Scene 변경 0건, Dynamic은 keyword fallback만 허용 | integration test |
+| TR-SC08 | DB 저장 실패 시 Scene/Dynamic/TurnResult 전체 rollback | transaction test |
+| TR-SC09 | 다음 턴 prompt에 최신 SceneState 블록 포함 | prompt test |
+| TR-SC10 | Scene/Turn Inspector가 조회 전용으로 결과 표시 | browser manual + API test |
+| TR-SC11 | 기존 WebSocket done consumer가 계속 동작 | WebSocket regression test |
+| TR-SC12 | migration이 기존 세션에 기본 SceneState backfill | migration test |
+
+### 19.1.12 구현 경계
+
+- Always: UTF-8, 한국어 주석, strict Pydantic, Alembic migration, 테스트 우선, 문서 동기화
+- Ask first: 계약 필드 변경, LLM 후처리 호출 분리, 외부 dependency 추가, SceneState 수동 편집 도입
+- Never: 자연어 regex만으로 state patch 생성, invalid patch 부분 적용, assistant 메시지 삭제, 사용자 미선언 행동 확정, 기존 DynamicState 테이블 의미 변경
+
+---
+
+## 19.2 v1.2.0 감사 remediation 계약
+
+> 상태: **기능 구현 및 literal checklist 완료, 전체 audit gate HOLD**
+>
+> 감사 provenance: `docs/audit/audit_report_9.md`는 coder remediation/verification evidence다. 2026-08-29 기준 `docs/audit/audit_report_10.md`이 독립 HOLD를 판정했으며, 이후에는 `docs/audit/`에서 더 높은 번호로 생성된 독립 read-only 보고서가 이 기준 시점 판정을 대체한다. 고정 report 번호에는 영구 authority를 부여하지 않는다.
+>
+> 근거: `docs/multi_audit/1/final_audit_report_1.md`의 FIN-F001~FIN-F022
+>
+> 설계 결정: `DESIGN_DECISIONS.md` DD-32
+
+### 19.2.1 canonical identity와 live state
+
+- RP 캐릭터의 canonical entity와 ID는 `AIPersona(ai_)`다. `ChatProfile.ai_persona_ids`, 장면 등장 인물, 캐릭터별 DynamicState, TurnResult attribution, prompt source ID가 같은 ID를 사용한다.
+- `PersonaCard(pc_)`는 기존 VibeSmith 원문/아카이브 호환 데이터로만 유지하며 런타임 FK의 대상이 아니다. migration은 직접 PK 참조로 deterministic `ai_legacy_...` ID를 만들 수 있지만 이름 기반 추측 mapping은 금지한다.
+- 세션별 live state는 `SceneState + AIPersona별 DynamicCharacterState`다. `SceneState.active_facts`와 `SceneState.unresolved_hooks`는 history trimming 이후에도 유지되는 bounded continuity projection이다.
+- `active_facts`와 `unresolved_hooks`는 각각 최대 32개다. patch의 add/resolve 연산만 허용하고, 해결된 hook과 제거된 fact는 live prompt에서 재주입하지 않는다. 전체 TurnResult는 append-only 감사 기록으로 남긴다.
+- DynamicState의 live memories는 최대 32개, events는 최대 16개다. 새 항목 적용 뒤 오래된 항목부터 archive 대상이 되며 live blob과 analyzer prompt에는 상한 안의 항목만 포함한다.
+
+### 19.2.2 턴 무결성과 실패 의미
+
+- 한 세션은 process-local `TurnCoordinator` single-writer로 직렬화한다. 현재 user message ID는 WebSocket handler가 저장 직후 service에 명시적으로 전달하며 `msgs[-2]` 추론을 금지한다.
+- 같은 `(session_id, user_message_id)`와 `assistant_message_id`는 각각 최대 한 TurnResult만 허용한다. DynamicState는 `(session_id, character_id)`가 unique다.
+- SceneState와 DynamicState는 DB conditional update의 expected revision/version이 일치할 때만 갱신한다. 한 항목이라도 충돌하면 전체 state transaction을 rollback한다.
+- `no_change`는 장면, continuity, 모든 캐릭터 상태가 불변인 경우다. `failed`는 분석·timeout·검증·state transaction 실패를 뜻하며 SceneState와 DynamicState를 바꾸지 않는다.
+- 모든 실패는 assistant message를 보존하고, 원래 source scene revision과 정규화된 오류를 가진 durable failed TurnResult를 별도 보상 transaction으로 최대 한 번 기록한다.
+- 후처리 전체 wall-clock deadline은 30초다. timeout/cancel 시 Provider iterator를 닫고 failed 결과를 기록한다.
+
+### 19.2.3 PromptOrder와 bounded context
+
+- `prompt_order_json`은 §12.2의 `{kind, enabled, order_index}` 객체 배열만 허용한다. unknown kind, 중복 kind, 잘못된 타입은 API에서 422로 거부한다.
+- `system_base`와 `current_input`은 정확히 한 번 포함되고 항상 enabled다. `chat_history`는 생략 가능하다. 빈 order는 server default로 정규화한다.
+- 모든 prompt source는 하나의 total input budget을 공유한다. output reserve를 먼저 제외한 뒤 system/current input, scene/dynamic/continuity, persona, 관련 lore/world, contiguous recent history 순서로 whole-block 선택한다.
+- current input은 최대 32 KiB, assistant output은 최대 2 MiB, prompt snapshot JSON은 최대 256 KiB, 압축 blob은 1 MiB, 해제 결과는 4 MiB다. 초과 입력은 저장 전에 거부하고 초과 출력/상태는 명시적 실패로 종료한다.
+- history query는 최근 64개 메시지만 읽는다. 선택은 최신 메시지부터 연속된 suffix이며 첫 budget 초과에서 중단한다. role과 message ID는 content 비교 없이 원본 레코드 provenance로 유지한다. snapshot의 truncation 진단은 count와 최대 64개 ID로 제한한다.
+
+### 19.2.4 attribution과 신뢰 경계
+
+- analyzer의 `character_updates`는 `character_id`를 가진 배열이다. ChatProfile allowlist 밖 ID, 중복 ID, assistant가 만든 player commitment, 존재하지 않는 scene character patch는 전체 분석 결과를 거부한다.
+- Lore activation key는 저장/API/matcher 모두에서 strip 후 1자 이상이어야 하며 casefold 기준 중복을 거부한다.
+- WebSocket은 loopback binding, 자체 Origin allowlist, URL log에 남지 않는 subprotocol session capability, 32 KiB frame, session별 초당 4 frame burst 제한을 적용한다. 브라우저 Origin이 없으면 요청을 거부한다.
+- Gemini는 custom URL을 받지 않는다. OpenRouter의 key-bearing 요청은 `https://openrouter.ai/api/v1`만 허용한다. LM Studio는 credential 없는 `http(s)` loopback endpoint만 허용하며 redirect를 따르지 않는다.
+- Provider/LLM/user/DB 문자열은 DOM API의 `textContent`로 렌더링한다. HTML template에 넣어야 하는 값은 공용 context-aware encoder를 거친다.
+- secret write 뒤 DB 저장 실패 시 새 secret을 보상 삭제한다. Provider 삭제는 secret 삭제가 실패하면 DB row 삭제를 중단하고 오류를 표면화한다.
+
+### 19.2.5 migration과 삭제
+
+- 신규 세션과 revision 1 SceneState는 같은 DB transaction에서 생성한다.
+- `alembic_version` 없는 DB는 실제 table/column/index topology와 일치하는 마지막 완전 revision에만 stamp한다. 부분 topology는 head stamp하지 않고 진단 가능한 fail-stop으로 종료한다.
+- 세션 삭제는 TurnResult, Memory, DynamicState, SceneState, ChatMessage, ChatSession 순서를 FK-enabled 단일 transaction/cascade 정책으로 처리한다. 이 로컬 앱의 명시적 삭제는 archive 보존 없이 세션 그래프 전체를 삭제한다.
+
+### 19.2.6 완료 gate
+
+- FIN-F001~FIN-F022 각각에 재현 테스트 또는 source/contract 검사가 연결되어야 한다.
+- fresh/legacy/partial DB, 1/100/1,000-turn bounded state, 두 캐릭터 attribution, concurrent/retry, timeout, corrupt/oversized blob, WebSocket Origin/frame, Provider URL, DOM sink를 결정적으로 검증한다.
+- ruff, mypy, 전체 no-cache pytest, `git diff --check`, PyInstaller build/smoke가 완료되기 전에는 v1.2.0 PASS 또는 구현 완료로 표기하지 않는다.
+
+### 19.2.7 Turn 6 복구 계약
+
+- `player_commitments`는 현재 user message에서 그대로 인용한 완전한 절만 허용한다. 질문, 부정, 의향, 조건 절은 substring이 일치해도 거부한다.
+- process-local `TurnCoordinator`가 WebSocket frame 수락, user message 저장, prompt cutoff, Provider, assistant 저장, post-turn까지 소유한다. 지원 runtime은 단일 worker이며 multi-worker는 이 버전의 운영 범위 밖이다.
+- frame limiter는 connection이 아니라 session 단위로 초당 4개를 합산한다. WebSocket capability는 handshake 때 1회 소비한다.
+- post-turn analysis history는 UTF-8 64 KiB, 완성 analysis prompt는 256 KiB를 넘지 않는다. 현재 user/assistant pair와 live state를 우선 보존한다.
+- Provider kind는 생성 후 변경할 수 없다. endpoint/credential 종류 변경은 새 Provider profile 생성으로 수행한다.
+- session detail message page는 기본 50개, 최대 100개다. snapshot은 별도 endpoint에서만 조회하고 한 page의 message content는 2 MiB 이하로 제한한다.
+- frontend는 처음 50개를 렌더링하고 명시적 older-page CTA를 제공하며 한 번에 유지하는 message bubble은 최대 500개다.
+- legacy PersonaCard migration은 row FK뿐 아니라 bounded decode한 DynamicState blob 내부 `character_id`도 deterministic canonical ID로 다시 인코딩한다. 손상 blob은 fail-stop한다.
+
+### 19.2.8 Turn 8 장기 세션 read/work 계약
+
+- DB의 legacy oversized message 원문은 변경하지 않는다. session page query는 message당 최대 256 KiB BLOB prefix만 읽고 page 총 UTF-8 2 MiB budget을 적용하며 `content_truncated=true`, `original_content_bytes`를 포함한다.
+- oversized preview row도 정상 cursor anchor가 되며 다음 page는 그 row 이전 message부터 연속해서 조회한다. 이 버전은 oversized 원문 download/detail API를 추가하지 않는다.
+- `chat_messages(session_id, created_at, id)` index는 recent history와 cursor order를 지원한다. `chat_messages(session_id, role)` index는 turn count를 지원한다.
+- recent/page/count `EXPLAIN QUERY PLAN`에는 `SCAN chat_messages`와 `USE TEMP B-TREE FOR ORDER BY`가 없어야 한다.
+- 1천/1만/10만 message fixture에서 각 hot query는 로컬/CI SQLite 기준 100 ms 미만이어야 한다. query-plan gate가 주된 구조적 완료 기준이고 latency는 회귀 경보 기준이다.
 
 ---
 

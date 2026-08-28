@@ -6,7 +6,7 @@
 // - AI 생성 모달: 캐릭터/로어북 복수 선택 + 카테고리 선택 + 바이브 입력 → 엔트리 자동 생성
 // - 엔트리 편집 모달: 제목, 내용, 우선순위 필드 수정
 
-import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
 
 /**
  * 월드북 페이지를 렌더링한다.
@@ -397,9 +397,7 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
     const modelSelect = document.getElementById('world-vf-model');
     const updateModels = () => {
       const models = providerModels[provSelect.value] || [];
-      modelSelect.innerHTML = models.length === 0
-        ? '<option value="">모델 없음</option>'
-        : models.map(m => `<option value="${m.id}">${escapeHtml(m.name || m.id)}</option>`).join('');
+      populateModelSelect(modelSelect, models);
     };
     provSelect.addEventListener('change', updateModels);
     if (providers.length > 0) updateModels();
@@ -471,4 +469,3 @@ async function deleteWorldEntry(entryId, worldbookId, bookName) {
     await showWorldEntries(worldbookId, bookName);
   } catch (err) { showToast(`삭제 실패: ${err.message}`, 'error', 5000); }
 }
-

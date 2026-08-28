@@ -8,14 +8,13 @@ import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../ap
 
 // 기본 프롬프트 블록 목록
 const DEFAULT_PROMPT_BLOCKS = [
-  { key: 'system_base', label: '시스템 베이스', icon: '⚙️' },
-  { key: 'ai_persona', label: 'AI 페르소나', icon: '🤖' },
-  { key: 'user_persona', label: '사용자 페르소나', icon: '👤' },
-  { key: 'worldbook', label: '월드북', icon: '🌍' },
-  { key: 'lorebook', label: '로어북', icon: '📖' },
-  { key: 'dynamic_state', label: '동적 상태', icon: '🎭' },
-  { key: 'chat_history', label: '대화 히스토리', icon: '💬' },
-  { key: 'user_message', label: '사용자 메시지', icon: '✉️' },
+  { key: 'system_base', label: '시스템 베이스', icon: '⚙️', enabled: true },
+  { key: 'ai_persona', label: 'AI 페르소나', icon: '🤖', enabled: true },
+  { key: 'worldbook', label: '월드북', icon: '🌍', enabled: true },
+  { key: 'lorebook', label: '로어북', icon: '📖', enabled: true },
+  { key: 'user_persona', label: '사용자 페르소나', icon: '👤', enabled: true },
+  { key: 'chat_history', label: '대화 히스토리', icon: '💬', enabled: true },
+  { key: 'current_input', label: '현재 입력', icon: '✉️', enabled: true },
 ];
 
 /**
@@ -95,9 +94,11 @@ async function loadPromptOrder(profileId) {
 
     if (savedOrder.length > 0) {
       // 저장된 순서 기반으로 블록 재배열
-      currentBlockOrder = savedOrder.map(key =>
-        DEFAULT_PROMPT_BLOCKS.find(b => b.key === key) || { key, label: key, icon: '📦' }
-      );
+      currentBlockOrder = savedOrder.map(item => {
+        const key = item.kind;
+        const base = DEFAULT_PROMPT_BLOCKS.find(b => b.key === key);
+        return { ...base, key, enabled: item.enabled };
+      }).filter(item => item.key);
       // 누락된 블록 추가
       DEFAULT_PROMPT_BLOCKS.forEach(b => {
         if (!currentBlockOrder.find(o => o.key === b.key)) {
@@ -147,7 +148,11 @@ function moveBlock(index, direction) {
 
 async function savePromptOrder() {
   if (!currentProfileId) return;
-  const orderJson = JSON.stringify(currentBlockOrder.map(b => b.key));
+  const orderJson = JSON.stringify(currentBlockOrder.map((block, index) => ({
+    kind: block.key,
+    enabled: block.enabled !== false,
+    order_index: index * 10,
+  })));
   try {
     // ChatProfile의 prompt_order_json만 업데이트
     const profiles = await apiGet('/chat-profiles');

@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -138,6 +139,11 @@ class AIPersonaRow(Base):
     skills: Mapped[str] = mapped_column(Text, nullable=False, default="")
     interests: Mapped[str] = mapped_column(Text, nullable=False, default="")
     weaknesses: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source_persona_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+    dynamic_states: Mapped[list["DynamicStateRow"]] = relationship(
+        back_populates="ai_persona", cascade="all, delete-orphan",
+    )
 
 
 # --- 로어북 ---
@@ -256,7 +262,7 @@ class ChatMessageRow(Base):
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     session_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("chat_sessions.id"), nullable=False
+        Text, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False
     )
     role: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -265,6 +271,11 @@ class ChatMessageRow(Base):
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
 
     session: Mapped["ChatSessionRow"] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        Index("ix_chat_messages_session_created_id", "session_id", "created_at", "id"),
+        Index("ix_chat_messages_session_role", "session_id", "role"),
+    )
 
 
 # ============================================================
@@ -293,26 +304,20 @@ class PersonaCardRow(Base):
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
 
-    # 역참조: 이 페르소나의 동적 상태들
-    dynamic_states: Mapped[list["DynamicStateRow"]] = relationship(
-        back_populates="persona_card", cascade="all, delete-orphan",
-    )
-
-
 class DynamicStateRow(Base):
     """캐릭터 동적 상태 테이블 (ZSTD 압축 JSON blob).
 
-    하나의 PersonaCard + 하나의 ChatSession에 연결된다.
+    하나의 canonical AIPersona + 하나의 ChatSession에 연결된다.
     state_blob에는 DynamicCharacterState 전체가 ZSTD 압축된 바이너리로 저장된다.
     """
     __tablename__ = "dynamic_states"
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     character_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("persona_cards.id"), nullable=False,
+        Text, ForeignKey("ai_personas.id", ondelete="CASCADE"), nullable=False,
     )
     session_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("chat_sessions.id"), nullable=False,
+        Text, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False,
     )
     state_blob: Mapped[bytes] = mapped_column(nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -320,11 +325,12 @@ class DynamicStateRow(Base):
     updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
 
     # 관계
-    persona_card: Mapped["PersonaCardRow"] = relationship(back_populates="dynamic_states")
+    ai_persona: Mapped["AIPersonaRow"] = relationship(back_populates="dynamic_states")
 
     __table_args__ = (
         Index("ix_dynamic_states_session", "session_id"),
         Index("ix_dynamic_states_character", "character_id"),
+        UniqueConstraint("session_id", "character_id", name="uq_dynamic_states_session_character"),
     )
 
 
@@ -338,7 +344,7 @@ class MemoryRow(Base):
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     dynamic_state_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("dynamic_states.id"), nullable=False,
+        Text, ForeignKey("dynamic_states.id", ondelete="CASCADE"), nullable=False,
     )
     trigger_type: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
@@ -351,3 +357,47 @@ class MemoryRow(Base):
         Index("ix_memories_trigger", "trigger_type"),
     )
 
+
+# ============================================================
+# [v1.2.0] 장면 상태 & 턴 결과 영속화 테이블
+# ============================================================
+
+class SceneStateRow(Base):
+    """장면 상태 테이블 (ZSTD 압축 JSON blob). spec.md §19.1.8 scene_states."""
+    __tablename__ = "scene_states"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    state_blob: Mapped[bytes] = mapped_column(nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_turn: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
+
+
+class TurnResultRow(Base):
+    """턴 후처리 결과 테이블. spec.md §19.1.8 turn_results."""
+    __tablename__ = "turn_results"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    user_message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False
+    )
+    assistant_message_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("chat_messages.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    result_json: Mapped[str] = mapped_column(Text, nullable=False)
+    analysis_status: Mapped[str] = mapped_column(Text, nullable=False)
+    source_scene_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    applied_scene_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
+
+    __table_args__ = (
+        Index("ix_turn_results_session", "session_id"),
+        Index("ix_turn_results_user_msg", "user_message_id"),
+        UniqueConstraint("session_id", "user_message_id", name="uq_turn_results_session_user"),
+    )

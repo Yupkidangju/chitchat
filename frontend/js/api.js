@@ -78,6 +78,25 @@ export function escapeHtml(str) {
   return el.innerHTML;
 }
 
+/** 외부 Provider 모델을 HTML attribute 조립 없이 안전하게 option으로 만든다. */
+export function populateModelSelect(select, models, emptyLabel = '모델 없음') {
+  const options = [];
+  if (!models.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = emptyLabel;
+    options.push(option);
+  } else {
+    for (const model of models) {
+      const option = document.createElement('option');
+      option.value = String(model.model_id || '');
+      option.textContent = String(model.display_name || model.model_id || '');
+      options.push(option);
+    }
+  }
+  select.replaceChildren(...options);
+}
+
 /**
  * [v1.0.0] 토스트 알림을 표시한다.
  * 타입별 색상(success, error, info, warning)으로 구분하며,

@@ -9,8 +9,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from collections.abc import Callable
+from collections import defaultdict
 from datetime import datetime, timezone
+from typing import Any, Tuple
 from chitchat.db.models import ChatMessageRow, ChatProfileRow, ChatSessionRow, UserPersonaRow
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.domain.chat_session import InvalidSessionTransitionError, validate_session_transition
@@ -22,14 +25,18 @@ from chitchat.domain.provider_contracts import (
 from chitchat.providers.registry import ProviderRegistry
 from chitchat.secrets.key_store import KeyStore
 from chitchat.domain.dynamic_state import DynamicCharacterState
+from chitchat.domain.scene import SceneState
 from chitchat.services.dynamic_state_engine import DynamicStateEngine
 from chitchat.services.prompt_service import PromptService
+from chitchat.security.websocket import FrameRateLimiter
 
 logger = logging.getLogger(__name__)
 
+POST_TURN_TIMEOUT_SECONDS = 30.0
+
 # 콜백 타입: delta 텍스트를 UI에 전달
 OnChunkCallback = Callable[[str], None]
-OnFinishCallback = Callable[[str, dict[str, object] | None, str], None]  # (full_text, usage, message_id)
+OnFinishCallback = Callable[[str, dict[str, object] | None, str, str, int], None]  # (full_text, usage, message_id, turn_result_status, scene_revision)
 OnErrorCallback = Callable[[str], None]
 
 
@@ -37,7 +44,7 @@ class ChatService:
     """채팅 스트리밍 서비스.
 
     세션 생성, 메시지 저장, 스트리밍 실행/취소를 관리한다.
-    [v1.0.0] DynamicStateEngine을 통해 매 턴 후 캐릭터 상태를 갱신한다.
+    [v1.2.0] PostTurnAnalyzer를 통해 매 턴 후 장면/캐릭터 상태를 원자적 트랜잭션으로 분석/갱신한다.
     """
     def __init__(
         self,
@@ -46,25 +53,32 @@ class ChatService:
         key_store: KeyStore,
         prompt_service: PromptService,
         dynamic_state_engine: DynamicStateEngine | None = None,
+        post_turn_analyzer: Any | None = None,
     ) -> None:
         self._repos = repos
         self._providers = providers
         self._key_store = key_store
         self._prompt_svc = prompt_service
         self._dse = dynamic_state_engine
+        self._pta = post_turn_analyzer
         self._current_task: asyncio.Task | None = None  # type: ignore[type-arg]
+        self._session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._session_frame_limiters: defaultdict[str, FrameRateLimiter] = defaultdict(FrameRateLimiter)
+        self._session_pending_turns: defaultdict[str, int] = defaultdict(int)
+        self._ws_capabilities: dict[str, str] = {}
 
     # --- 세션 관리 ---
 
     def create_session(self, title: str, chat_profile_id: str, user_persona_id: str) -> ChatSessionRow:
-        """새 채팅 세션을 생성한다."""
+        """새 채팅 세션과 기본 SceneState를 원자적으로 생성한다."""
         now = datetime.now(timezone.utc).isoformat()
         row = ChatSessionRow(
             id=new_id("cs_"), title=title, chat_profile_id=chat_profile_id,
             user_persona_id=user_persona_id, status="draft",
             created_at=now, updated_at=now,
         )
-        return self._repos.chat_sessions.upsert(row)
+        scene = SceneState(session_id=row.id, updated_at_iso=now)
+        return self._repos.chat_sessions.create_with_scene(row, scene)
 
     def get_session(self, id_: str) -> ChatSessionRow | None:
         return self._repos.chat_sessions.get_by_id(id_)
@@ -74,6 +88,23 @@ class ChatService:
 
     def get_session_messages(self, session_id: str) -> list[ChatMessageRow]:
         return self._repos.chat_messages.get_by_session(session_id)
+
+    def get_session_message_page(
+        self, session_id: str, *, limit: int = 50, before_id: str | None = None,
+    ) -> tuple[list[ChatMessageRow], bool]:
+        return self._repos.chat_messages.get_page_by_session(
+            session_id, limit=limit, before_id=before_id,
+        )
+
+    def get_session_message_preview_page(
+        self, session_id: str, *, limit: int = 50, before_id: str | None = None,
+    ) -> tuple[list[Any], bool]:
+        return self._repos.chat_messages.get_preview_page_by_session(
+            session_id, limit=limit, before_id=before_id,
+        )
+
+    def get_message(self, message_id: str) -> ChatMessageRow | None:
+        return self._repos.chat_messages.get_by_id(message_id)
 
     def get_available_chat_profiles(self) -> list[ChatProfileRow]:
         """사용 가능한 채팅 프로필 목록을 반환한다."""
@@ -88,8 +119,35 @@ class ChatService:
 
         세션 삭제 시 해당 세션의 모든 메시지도 함께 삭제된다.
         """
-        self._repos.chat_messages.delete_by_session(session_id)
-        return self._repos.chat_sessions.delete_by_id(session_id)
+        deleted = self._repos.chat_sessions.delete_graph(session_id)
+        if deleted:
+            self._ws_capabilities.pop(session_id, None)
+            self._session_locks.pop(session_id, None)
+            self._session_frame_limiters.pop(session_id, None)
+            self._session_pending_turns.pop(session_id, None)
+        return deleted
+
+    def issue_ws_capability(self, session_id: str) -> str:
+        """REST-authorized caller에게 session-bound 단기 runtime capability를 발급한다."""
+        if self._repos.chat_sessions.get_by_id(session_id) is None:
+            raise ValueError("세션을 찾을 수 없습니다.")
+        capability = secrets.token_urlsafe(32)
+        self._ws_capabilities[session_id] = capability
+        return capability
+
+    def validate_ws_capability(self, session_id: str, capability: str | None) -> bool:
+        expected = self._ws_capabilities.get(session_id)
+        return bool(expected and capability and secrets.compare_digest(expected, capability))
+
+    def consume_ws_capability(self, session_id: str, capability: str | None) -> bool:
+        if not self.validate_ws_capability(session_id, capability):
+            return False
+        self._ws_capabilities.pop(session_id, None)
+        return True
+
+    def check_ws_frame(self, session_id: str, frame: str) -> None:
+        """같은 session의 모든 connection frame을 하나의 limiter로 집계한다."""
+        self._session_frame_limiters[session_id].check(frame)
 
 
     def _transition(self, session: ChatSessionRow, target: ChatSessionStatus) -> ChatSessionRow:
@@ -105,6 +163,8 @@ class ChatService:
 
     def save_user_message(self, session_id: str, content: str) -> ChatMessageRow:
         """사용자 메시지를 저장한다."""
+        if len(content.encode("utf-8")) > 32 * 1024:
+            raise ValueError("사용자 메시지는 UTF-8 32 KiB를 초과할 수 없습니다.")
         now = datetime.now(timezone.utc).isoformat()
         row = ChatMessageRow(
             id=new_id("msg_"), session_id=session_id, role="user",
@@ -149,7 +209,7 @@ class ChatService:
                 for b in prompt_snapshot.blocks
             ]
 
-            snapshot_json = json.dumps({
+            snapshot = {
                 "chat_profile_id": chat_profile_id,
                 "user_persona_id": user_persona_id,
                 "model_profile_id": model_profile_id,
@@ -167,7 +227,19 @@ class ChatService:
                 "truncated_count": prompt_snapshot.truncated_count,
                 "usage": usage,
                 "created_at_iso": now,
-            }, ensure_ascii=False)
+            }
+            snapshot_json = json.dumps(snapshot, ensure_ascii=False)
+            if len(snapshot_json.encode("utf-8")) > 256 * 1024:
+                snapshot_json = json.dumps({
+                    "chat_profile_id": chat_profile_id,
+                    "user_persona_id": user_persona_id,
+                    "model_profile_id": model_profile_id,
+                    "total_token_estimate": prompt_snapshot.total_tokens,
+                    "history_count": prompt_snapshot.history_count,
+                    "truncated_count": prompt_snapshot.truncated_count,
+                    "snapshot_truncated": True,
+                    "created_at_iso": now,
+                }, ensure_ascii=False)
         row = ChatMessageRow(
             id=new_id("msg_"), session_id=session_id, role="assistant",
             content=content, prompt_snapshot_json=snapshot_json,
@@ -183,6 +255,43 @@ class ChatService:
         on_chunk: OnChunkCallback,
         on_finish: OnFinishCallback,
         on_error: OnErrorCallback,
+        user_message_id: str | None = None,
+    ) -> None:
+        """한 세션의 Provider/후처리 턴을 single-writer로 직렬화한다."""
+        async with self._session_locks[session_id]:
+            await self._start_stream_unlocked(
+                session_id, on_chunk, on_finish, on_error, user_message_id,
+            )
+
+    async def start_user_turn(
+        self,
+        session_id: str,
+        content: str,
+        on_chunk: OnChunkCallback,
+        on_finish: OnFinishCallback,
+        on_error: OnErrorCallback,
+    ) -> None:
+        """frame acceptance 이후 user save부터 post-turn까지 인과 순서로 직렬화한다."""
+        if self._session_pending_turns[session_id] >= 2:
+            on_error("세션의 대기 중인 턴이 가득 찼습니다. 현재 응답 후 다시 시도하세요.")
+            return
+        self._session_pending_turns[session_id] += 1
+        try:
+            async with self._session_locks[session_id]:
+                user_message = self.save_user_message(session_id, content)
+                await self._start_stream_unlocked(
+                    session_id, on_chunk, on_finish, on_error, user_message.id,
+                )
+        finally:
+            self._session_pending_turns[session_id] -= 1
+
+    async def _start_stream_unlocked(
+        self,
+        session_id: str,
+        on_chunk: OnChunkCallback,
+        on_finish: OnFinishCallback,
+        on_error: OnErrorCallback,
+        user_message_id: str | None,
     ) -> None:
         """스트리밍을 시작한다.
 
@@ -196,14 +305,13 @@ class ChatService:
             on_error(f"세션을 찾을 수 없습니다: {session_id}")
             return
 
-        # draft → active 전이 (첫 메시지 시)
-        if session.status == "draft":
-            session = self._transition(session, "active")
-
-        # active → streaming 전이
-        session = self._transition(session, "streaming")
-
         try:
+            # draft/stopped/failed는 다음 전송 전에 active로 복구한다.
+            if session.status in {"draft", "stopped", "failed"}:
+                session = self._transition(session, "active")
+
+            session = self._transition(session, "streaming")
+
             # ChatProfile 로드
             cp = self._repos.chat_profiles.get_by_id(session.chat_profile_id)
             if not cp:
@@ -223,12 +331,25 @@ class ChatService:
             api_key: str | None = None
             if prov.provider_kind != "lm_studio" and prov.secret_ref:
                 api_key = self._key_store.get_key(prov.id, prov.provider_kind)
+                if api_key is None:
+                    from chitchat.secrets.key_store import KeyStoreError
+                    raise KeyStoreError(
+                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                    )
 
             # 히스토리 로드
-            msgs = self._repos.chat_messages.get_by_session(session_id)
-            history = [(m.role, m.content) for m in msgs]
+            msgs = self._repos.chat_messages.get_recent_by_session(session_id, limit=64)
+            current_user = (
+                self._repos.chat_messages.get_by_id(user_message_id)
+                if user_message_id else next((m for m in reversed(msgs) if m.role == "user"), None)
+            )
+            if current_user is None or current_user.session_id != session_id or current_user.role != "user":
+                raise ValueError("현재 턴의 user message를 찾을 수 없습니다.")
+            history_rows = [m for m in msgs if m.id != current_user.id]
+            history = [(m.role, m.content) for m in history_rows]
             # [v0.1.4] 잘린 메시지 ID 추적을 위해 ID 리스트 추출
-            history_ids = [m.id for m in msgs]
+            history_ids = [m.id for m in history_rows]
 
             # 프롬프트 조립
             settings = json.loads(mp.settings_json)
@@ -238,11 +359,12 @@ class ChatService:
             assembled = self._prompt_svc.build_prompt(
                 chat_profile_id=session.chat_profile_id,
                 user_persona_id=session.user_persona_id,
-                history_messages=history[:-1],  # 현재 입력 제외
-                current_input=history[-1][1] if history else "",
+                history_messages=history,
+                current_input=current_user.content,
                 context_budget=context_budget,
                 max_output_tokens=max_output,
-                history_message_ids=history_ids[:-1] if len(history_ids) > 1 else None,
+                history_message_ids=history_ids,
+                session_id=session_id,
             )
 
             messages = [ChatCompletionMessage(role=m.role, content=m.content) for m in assembled.messages]
@@ -266,27 +388,47 @@ class ChatService:
             full_text = ""
             last_usage: dict[str, object] | None = None
 
-            async for chunk in adapter.stream_chat(profile_data, request, api_key):
-                full_text += chunk.delta
-                on_chunk(chunk.delta)
-                if chunk.usage:
-                    last_usage = chunk.usage
-                if chunk.finish_reason:
-                    break
+            stream = adapter.stream_chat(profile_data, request, api_key)
+            try:
+                async for chunk in stream:
+                    full_text += chunk.delta
+                    if len(full_text.encode("utf-8")) > 2 * 1024 * 1024:
+                        raise ValueError("Provider 출력이 UTF-8 2 MiB 상한을 초과했습니다.")
+                    on_chunk(chunk.delta)
+                    if chunk.usage:
+                        last_usage = chunk.usage
+                    if chunk.finish_reason:
+                        break
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
 
             # 어시스턴트 메시지 저장
             # [v1.0.0] 저장된 메시지 ID를 on_finish에 전달하여 Inspector가 스냅샷을 조회할 수 있게 한다
             saved_msg = self.save_assistant_message(session_id, full_text, assembled, last_usage)
 
-            # [v1.0.0] 동적 상태 갱신 — 비차단, 실패 시 스트리밍 결과에 영향 없음
-            await self._update_dynamic_state(session_id, full_text)
+            # [v1.2.0] 동적 상태 및 장면 상태 통합 후처리 프로세스 실행
+            # user 메시지와 assistant 메시지 ID를 확보하여 후처리 엔진 호출
+            user_msg = current_user
+            assistant_msg = saved_msg
+
+            turn_count = self._repos.chat_messages.count_by_session_role(session_id, "assistant")
+
+            turn_result_status = "no_change"
+            scene_revision = 1
+
+            if user_msg and assistant_msg:
+                turn_result_status, scene_revision = await self._post_turn_process(
+                    session_id, user_msg, assistant_msg, turn_count
+                )
 
             # streaming → active 전이
             session = self._repos.chat_sessions.get_by_id(session_id)
             if session:
                 self._transition(session, "active")
 
-            on_finish(full_text, last_usage, saved_msg.id)
+            on_finish(full_text, last_usage, saved_msg.id, turn_result_status, scene_revision)
 
         except asyncio.CancelledError:
             # 사용자가 취소함 → streaming → stopped
@@ -308,186 +450,96 @@ class ChatService:
 
     # --- 동적 상태 갱신 ---
 
-    async def _update_dynamic_state(self, session_id: str, assistant_text: str) -> None:
-        """스트리밍 완료 후 캐릭터 동적 상태를 갱신한다.
+    async def _post_turn_process(
+        self,
+        session_id: str,
+        user_msg: ChatMessageRow,
+        assistant_msg: ChatMessageRow,
+        turn_number: int
+    ) -> Tuple[str, int]:
+        """대화 완료 후 장면 상태와 캐릭터 동적 상태를 통합 분석하고 원자적 트랜잭션으로 저장한다.
 
-        [v1.0.0] 2단계 분석:
-        1. AI 판단 기반 분석 (Provider 사용 가능 시)
-        2. 키워드 폴백 (AI 분석 실패 또는 Provider 없을 시)
-
-        실패 시 로그만 남기고 채팅 흐름에 영향을 주지 않는다.
+        [v1.2.0] PostTurnAnalyzer 분석 구동 및 DB 원자적 저장 적용.
         """
-        if not self._dse:
-            return
+        if not self._pta:
+            logger.warning("PostTurnAnalyzer가 제공되지 않았습니다. 폴백 실행.")
+            return "no_change", 1
 
         try:
-            from chitchat.db.models import DynamicStateRow
-
-            # 세션에서 캐릭터 ID 추출
-            session = self._repos.chat_sessions.get_by_id(session_id)
-            if not session:
-                return
-
-            # ChatProfile 로드
-            cp = self._repos.chat_profiles.get_by_id(session.chat_profile_id)
-            if not cp:
-                return
-
-            # [v1.1.1] ChatProfile에서 AI Persona ID를 가져옴
-            # ai_persona_ids_json은 JSON 배열 — 첫 번째를 주요 캐릭터로 사용
-            persona_ids = json.loads(cp.ai_persona_ids_json or "[]")
-            if not persona_ids:
-                logger.debug("AI 페르소나 미설정 — 동적 상태 갱신 생략")
-                return
-            character_id = persona_ids[0]
-
-            # 기존 동적 상태 로드 또는 생성
-            ds_row = self._repos.dynamic_states.get_by_character_session(
-                character_id, session_id,
-            )
-
-            if ds_row:
-                state = self._dse.decompress_state(ds_row.state_blob)
-            else:
-                state = self._dse.create_initial_state(character_id, session_id)
-
-            # 턴 카운트 증가
-            self._dse.increment_turn(state)
-
-            # AI 판단 기반 분석 시도 → 실패 시 키워드 폴백
-            ai_success = await self._try_ai_analysis(
-                session, cp, state, session_id, assistant_text,
-            )
-            if not ai_success:
-                self._keyword_fallback_analysis(state, assistant_text)
-
-            # ZSTD 압축 후 DB 저장
-            blob = self._dse.compress_state(state)
-            if ds_row:
-                ds_row.state_blob = blob
-                ds_row.version = state.version
-                ds_row.turn_count = state.turn_count
-                self._repos.dynamic_states.upsert(ds_row)
-            else:
-                new_row = DynamicStateRow(
-                    id=new_id("ds_"),
-                    character_id=character_id,
+            # 1. PostTurnAnalyzer 통합 분석 수행 (30초 timeout, low temp 0.1)
+            async with asyncio.timeout(POST_TURN_TIMEOUT_SECONDS):
+                turn_result, next_scene, updated_states = await self._pta.analyze_turn(
                     session_id=session_id,
-                    state_blob=blob,
-                    version=state.version,
-                    turn_count=state.turn_count,
+                    user_msg_id=user_msg.id,
+                    assistant_msg_id=assistant_msg.id,
+                    user_text=user_msg.content,
+                    assistant_text=assistant_msg.content,
+                    turn_number=turn_number
                 )
-                self._repos.dynamic_states.upsert(new_row)
+
+            # 2. DB 원자적 롤백 트랜잭션 저장 적용 (TR-SC08)
+            self._repos.apply_post_turn_result(
+                turn_result=turn_result,
+                next_scene_state=next_scene,
+                dynamic_state_updates=updated_states
+            )
+
+            # 3. scene_revision 결정
+            if turn_result.analysis_status == "applied" and next_scene:
+                scene_rev = next_scene.revision
+            else:
+                scene_row = self._repos.scene_states.get_by_session_id(session_id)
+                scene_rev = scene_row.revision if scene_row else 1
 
             logger.info(
-                "동적 상태 갱신 완료: 캐릭터=%s, 세션=%s, 턴=%d, AI분석=%s",
-                character_id, session_id, state.turn_count,
-                "성공" if ai_success else "폴백",
+                "턴 후처리 프로세스 완료: 세션=%s, 상태=%s, 장면_revision=%d",
+                session_id, turn_result.analysis_status, scene_rev
             )
+            return turn_result.analysis_status, scene_rev
 
-        except Exception:
-            # 동적 상태 갱신 실패는 채팅에 영향을 주지 않는다
-            logger.exception("동적 상태 갱신 실패 (비차단)")
+        except asyncio.CancelledError:
+            from chitchat.domain.scene import TurnResult
 
-    async def _try_ai_analysis(
-        self,
-        session: "ChatSessionRow",  # noqa: F821
-        cp: "ChatProfileRow",  # noqa: F821
-        state: DynamicCharacterState,
-        session_id: str,
-        assistant_text: str,
-    ) -> bool:
-        """AI Provider를 사용하여 대화를 분석하고 동적 상태를 갱신한다.
-
-        [v1.0.0] 성공 시 True, 실패 시 False를 반환하여 키워드 폴백을 결정한다.
-        """
-        try:
-            # ModelProfile → Provider 체인 로드
-            mp = self._repos.model_profiles.get_by_id(cp.model_profile_id)
-            if not mp:
-                return False
-
-            prov = self._repos.providers.get_by_id(mp.provider_profile_id)
-            if not prov:
-                return False
-
-            # API Key 조회
-            api_key: str | None = None
-            if prov.provider_kind != "lm_studio" and prov.secret_ref:
-                api_key = self._key_store.get_key(prov.id, prov.provider_kind)
-
-            # [v1.1.1] AI Persona 이름 가져오기 — ai_persona_ids_json 기반
-            persona_ids = json.loads(cp.ai_persona_ids_json or "[]")
-            persona = self._repos.ai_personas.get_by_id(persona_ids[0]) if persona_ids else None
-            character_name = persona.name if persona else "캐릭터"
-
-            # 최근 대화 히스토리 로드
-            msgs = self._repos.chat_messages.get_by_session(session_id)
-            recent_messages = [(m.role, m.content) for m in msgs[-10:]]
-
-            # 분석 프롬프트 생성 — _dse는 _update_dynamic_state에서 None 체크 완료
-            assert self._dse is not None
-            analysis_prompt = self._dse.build_analysis_prompt(
-                state, character_name, recent_messages,
+            failed = TurnResult(
+                session_id=session_id,
+                user_message_id=user_msg.id,
+                assistant_message_id=assistant_msg.id,
+                turn_number=turn_number,
+                summary="[후처리 취소] 대화는 보존되었으며 상태는 변경되지 않았습니다.",
+                outcome="no_state_change",
+                analysis_status="failed",
+                analysis_error="CancelledError: 후처리 작업 취소",
+                dynamic_state_mode="unchanged",
             )
+            try:
+                async with asyncio.timeout(2):
+                    await asyncio.shield(
+                        asyncio.to_thread(self._repos.record_failed_turn_result, failed),
+                    )
+            except Exception:
+                logger.exception("취소된 턴의 durable failure 기록 실패")
+            raise
+        except Exception as exc:
+            logger.exception("턴 후처리 프로세스 실패 (비차단)")
+            from chitchat.domain.scene import TurnResult
 
-            # 분석용 Provider 호출 (비스트리밍)
-            from chitchat.domain.provider_contracts import (
-                ChatCompletionMessage,
-                ChatCompletionRequest,
-                ModelGenerationSettings,
-                ProviderProfileData,
+            failed = TurnResult(
+                session_id=session_id,
+                user_message_id=user_msg.id,
+                assistant_message_id=assistant_msg.id,
+                turn_number=turn_number,
+                summary="[후처리 실패] 대화는 보존되었으며 상태는 변경되지 않았습니다.",
+                outcome="no_state_change",
+                analysis_status="failed",
+                analysis_error=f"{type(exc).__name__}: 후처리 상태 적용 실패",
+                dynamic_state_mode="unchanged",
             )
-
-            request = ChatCompletionRequest(
-                provider_profile_id=prov.id,
-                model_id=mp.model_id,
-                messages=[
-                    ChatCompletionMessage(role="system", content=analysis_prompt),
-                    ChatCompletionMessage(
-                        role="user",
-                        content="위 대화를 분석하고 JSON으로 응답하세요.",
-                    ),
-                ],
-                settings=ModelGenerationSettings(
-                    temperature=0.3,  # 분석이므로 낮은 온도
-                    max_output_tokens=500,
-                ),
-            )
-
-            profile_data = ProviderProfileData(
-                id=prov.id,
-                name=prov.name,
-                provider_kind=prov.provider_kind,  # type: ignore[arg-type]
-                base_url=prov.base_url,
-                secret_ref=prov.secret_ref,
-                timeout_seconds=prov.timeout_seconds,
-            )
-
-            # 스트리밍으로 수집 (비스트리밍 API가 없으므로)
-            adapter = self._providers.get(prov.provider_kind)  # type: ignore[arg-type]
-            response_text = ""
-            async for chunk in adapter.stream_chat(profile_data, request, api_key):
-                response_text += chunk.delta
-                if chunk.finish_reason:
-                    break
-
-            if not response_text.strip():
-                logger.warning("AI 분석 응답이 비어 있음")
-                return False
-
-            # JSON 파싱 + 적용
-            analysis = self._dse.parse_analysis_response(response_text)
-            if not analysis:
-                return False
-
-            self._dse.apply_analysis(state, analysis)
-            logger.info("AI 기반 동적 상태 분석 성공")
-            return True
-
-        except Exception:
-            logger.debug("AI 분석 실패 — 키워드 폴백으로 전환", exc_info=True)
-            return False
+            try:
+                self._repos.record_failed_turn_result(failed)
+            except Exception:
+                logger.exception("durable failed TurnResult 보상 기록 실패")
+            scene_row = self._repos.scene_states.get_by_session_id(session_id)
+            return "failed", scene_row.revision if scene_row else 1
 
     def _keyword_fallback_analysis(
         self,
@@ -526,4 +578,3 @@ class ChatService:
 
         if not triggered:
             logger.debug("키워드 폴백: 트리거 없음")
-

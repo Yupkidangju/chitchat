@@ -115,6 +115,11 @@ class TestModelGenerationSettings:
         with pytest.raises(ValidationError):
             ModelGenerationSettings(stop=["a"] * 9)
 
+    def test_extra_fields_forbidden(self) -> None:
+        """[v1.1.2] 알 수 없는 설정 키가 주입될 경우 ValidationError가 발생하는지 확인한다. (SEC-F001/DBG-F001 대응)"""
+        with pytest.raises(ValidationError):
+            ModelGenerationSettings(unsupported_field="some_value")  # type: ignore[call-arg]
+
 
 # --- UserPersona 테스트 ---
 

@@ -57,8 +57,9 @@ def match_lore_entries(
         if not entry.enabled:
             continue
         # activation_keys 중 하나라도 검색 텍스트에 포함되면 매칭
-        for key in entry.activation_keys:
-            if key.casefold() in search_text:
+        for raw_key in entry.activation_keys:
+            key = raw_key.strip().casefold()
+            if key and key in search_text:
                 matched.append(entry)
                 break
 

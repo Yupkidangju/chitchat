@@ -6,6 +6,14 @@
 
 import { escapeHtml } from '../api.js';
 
+export const MAX_RENDERED_MESSAGES = 500;
+
+export function enforceMessageDomLimit(container) {
+  while (container.querySelectorAll('.message').length > MAX_RENDERED_MESSAGES) {
+    container.querySelector('.message')?.remove();
+  }
+}
+
 /**
  * [v1.0.0] 메시지 버블 HTML을 생성한다.
  * assistant 메시지에는 프롬프트 보기 버튼을 추가한다.
@@ -13,16 +21,21 @@ import { escapeHtml } from '../api.js';
  */
 export function renderMessageBubble(m) {
   const roleLabel = m.role === 'user' ? '👤 나' : '🤖 AI';
-  // [v1.0.0] assistant 메시지에 스냅샷이 있으면 프롬프트 보기 버튼 추가
-  let promptBtn = '';
-  if (m.role === 'assistant' && m.prompt_snapshot_json) {
-    promptBtn = `<button class="btn-show-prompt" data-prompt-msg-id="${m.id}">🔍 프롬프트</button>`;
+  let buttons = '';
+  if (m.role === 'assistant') {
+    buttons += `<button class="btn-show-prompt" data-prompt-msg-id="${m.id}">🔍 프롬프트</button>`;
+    // [v1.2.0] 턴 후처리 결과 조회 버튼 추가
+    buttons += `<button class="btn-show-turn-result" data-turn-msg-id="${m.id}" style="margin-left: 0.5rem;">🔍 턴 결과</button>`;
   }
+  const truncatedNote = m.content_truncated
+    ? `<div class="text-secondary" role="status">내용 일부만 표시됨 · 원문 ${Number(m.original_content_bytes).toLocaleString()} bytes</div>`
+    : '';
   return `
     <div class="message message-${m.role}" data-msg-id="${m.id}">
       <div class="message-role">${roleLabel}</div>
       <div class="message-content">${escapeHtml(m.content)}</div>
-      ${promptBtn}
+      ${truncatedNote}
+      <div class="message-actions" style="margin-top: 0.3rem;">${buttons}</div>
     </div>
   `;
 }

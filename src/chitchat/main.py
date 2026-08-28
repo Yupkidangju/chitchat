@@ -47,8 +47,9 @@ def main() -> None:
     기본 포트 8000에서 localhost에 바인딩한다.
     브라우저에서 http://localhost:8000 으로 접속하여 사용한다.
     """
+    from chitchat import __version__
     port = 8000
-    print(f"\n  💬 chitchat v1.0.0 — http://localhost:{port}\n")
+    print(f"\n  💬 chitchat v{__version__} — http://localhost:{port}\n")
 
     # 브라우저 자동 오픈 (별도 스레드로 Uvicorn 시작 차단 방지)
     threading.Thread(target=_open_browser, args=(port,), daemon=True).start()

@@ -90,12 +90,13 @@ async def create_provider(
             base_url=body.base_url,
             timeout_seconds=body.timeout_seconds,
         )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except KeyStoreError as e:
-        # [v1.1.1] 키링 백엔드 미설치 시 명시적 안내
+        # [v1.1.3] 로컬 암호화 저장소 실패 시 명시적 안내
         raise HTTPException(
             status_code=422,
-            detail=f"API Key 저장 실패: {e}. "
-                   f"Linux에서는 gnome-keyring 또는 kwalletmanager를 설치해주세요.",
+            detail=f"API Key 저장 실패: {e}. 앱 데이터 디렉토리의 secrets 폴더 권한과 파일 상태를 확인해주세요.",
         ) from e
     return ProviderResponse(
         id=row.id,
@@ -126,12 +127,13 @@ async def update_provider(
             timeout_seconds=body.timeout_seconds,
             existing_id=provider_id,
         )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except KeyStoreError as e:
-        # [v1.1.1] 키링 백엔드 미설치 시 명시적 안내
+        # [v1.1.3] 로컬 암호화 저장소 실패 시 명시적 안내
         raise HTTPException(
             status_code=422,
-            detail=f"API Key 저장 실패: {e}. "
-                   f"Linux에서는 gnome-keyring 또는 kwalletmanager를 설치해주세요.",
+            detail=f"API Key 저장 실패: {e}. 앱 데이터 디렉토리의 secrets 폴더 권한과 파일 상태를 확인해주세요.",
         ) from e
     return ProviderResponse(
         id=row.id,
@@ -165,7 +167,13 @@ async def test_connection(
     svc: ProviderService = Depends(get_provider_service),
 ) -> dict[str, Any]:
     """Provider 연결을 테스트한다."""
-    health = await svc.test_connection(provider_id)
+    try:
+        health = await svc.test_connection(provider_id)
+    except KeyStoreError as e:
+        raise HTTPException(
+            status_code=422,
+            detail=f"API Key 조회 실패: {e}. 앱 데이터 디렉토리의 secrets 폴더 권한과 파일 상태를 확인해주세요.",
+        ) from e
     return {
         "ok": health.ok,
         "message": health.message,
@@ -184,6 +192,11 @@ async def fetch_models(
         caps = await svc.fetch_models(provider_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except KeyStoreError as e:
+        raise HTTPException(
+            status_code=422,
+            detail=f"API Key 조회 실패: {e}. 앱 데이터 디렉토리의 secrets 폴더 권한과 파일 상태를 확인해주세요.",
+        ) from e
     return [
         ModelCacheResponse(
             model_id=c.model_id,

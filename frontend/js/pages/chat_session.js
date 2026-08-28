@@ -7,10 +7,16 @@
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
 import { getState, setState } from '../store.js';
-import { renderMessageBubble } from './chat_utils.js'; // 사용 및 re-export 겸용
+import {
+  MAX_RENDERED_MESSAGES,
+  enforceMessageDomLimit,
+  renderMessageBubble,
+} from './chat_utils.js'; // 사용 및 re-export 겸용
 
 // [v1.1.1] 순환 import 방지: connectWebSocket은 동적 import로 가져온다
 let _connectWebSocket = null;
+let loadedMessageCount = 0;
+let nextBefore = null;
 async function getConnectWebSocket() {
   if (!_connectWebSocket) {
     const mod = await import('./chat_composer.js');
@@ -64,9 +70,11 @@ export async function selectSession(sessionId) {
   messagesEl.innerHTML = '<p style="color: var(--text-secondary); text-align: center;">메시지 로딩 중...</p>';
 
   try {
-    const session = await apiGet(`/sessions/${sessionId}`);
+    const session = await apiGet(`/sessions/${sessionId}?limit=50`);
+    loadedMessageCount = session.messages?.length || 0;
+    nextBefore = session.next_before;
     if (session.messages && session.messages.length > 0) {
-      messagesEl.innerHTML = session.messages.map(m => renderMessageBubble(m)).join('');
+      messagesEl.innerHTML = historyPageHtml(session.messages, session.has_more);
       messagesEl.scrollTop = messagesEl.scrollHeight;
     } else {
       messagesEl.innerHTML = '<div class="chat-empty"><p>아직 메시지가 없습니다. 대화를 시작하세요!</p></div>';
@@ -78,10 +86,47 @@ export async function selectSession(sessionId) {
 
   // WebSocket 연결 (chat_composer.js — 동적 import로 순환 방지)
   const connectWs = await getConnectWebSocket();
-  connectWs(sessionId);
+  await connectWs(sessionId);
+
+  // 동적 상태 및 장면 상태 새로고침 [v1.2.0]
+  const mod = await import('./chat_composer.js');
+  mod.refreshDynamicState();
+  mod.refreshSceneState();
 
   // 세션 목록 갱신 (활성 표시)
   await loadSessions();
+}
+
+function historyPageHtml(messages, hasMore) {
+  const button = hasMore && loadedMessageCount < MAX_RENDERED_MESSAGES
+    ? '<button class="btn btn-sm" id="btn-load-older">이전 메시지 불러오기</button>'
+    : '';
+  return `${button}${messages.map(m => renderMessageBubble(m)).join('')}`;
+}
+
+export async function loadOlderMessages() {
+  const sessionId = getState('currentSessionId');
+  if (!sessionId || !nextBefore || loadedMessageCount >= MAX_RENDERED_MESSAGES) return;
+  const messagesEl = document.getElementById('chat-messages');
+  const remainingSlots = MAX_RENDERED_MESSAGES - messagesEl.querySelectorAll('.message').length;
+  if (remainingSlots <= 0) return;
+  const pageLimit = Math.min(50, remainingSlots);
+  try {
+    const page = await apiGet(
+      `/sessions/${sessionId}?limit=${pageLimit}&before=${encodeURIComponent(nextBefore)}`,
+    );
+    document.getElementById('btn-load-older')?.remove();
+    loadedMessageCount += page.messages?.length || 0;
+    nextBefore = page.next_before;
+    const canLoadMore = page.has_more && loadedMessageCount < MAX_RENDERED_MESSAGES;
+    messagesEl.insertAdjacentHTML(
+      'afterbegin', historyPageHtml(page.messages || [], canLoadMore),
+    );
+    enforceMessageDomLimit(messagesEl);
+    loadedMessageCount = messagesEl.querySelectorAll('.message').length;
+  } catch (err) {
+    showToast(`이전 메시지 로드 실패: ${err.message}`, 'error', 5000);
+  }
 }
 
 /**

@@ -2,7 +2,7 @@
 # [v1.0.0] 사용자 설정 영속화
 #
 # app_data_dir/settings.json에 사용자 설정을 평문 JSON으로 저장한다.
-# API Key는 OS keyring(key_store.py)으로 별도 관리되므로 이 파일에 포함하지 않는다.
+# API Key는 로컬 암호화 저장소(key_store.py)로 별도 관리되므로 이 파일에 포함하지 않는다.
 # 민감 정보가 아니므로 암호화하지 않는다.
 #
 # 지원 설정:

@@ -30,6 +30,7 @@ from chitchat.providers.base import (
     ProviderStreamError,
 )
 from chitchat.providers.capability_mapper import map_lmstudio_model
+from chitchat.security.provider_urls import validate_provider_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ class LMStudioProvider:
 
     def _get_base_url(self, profile: ProviderProfileData) -> str:
         """Provider 프로필에서 base_url을 결정한다."""
-        return profile.base_url or _DEFAULT_BASE_URL
+        return validate_provider_base_url("lm_studio", profile.base_url) or _DEFAULT_BASE_URL
 
     async def validate_connection(
         self,
@@ -64,7 +65,9 @@ class LMStudioProvider:
         start = time.monotonic()
 
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=profile.timeout_seconds, follow_redirects=False,
+            ) as client:
                 resp = await client.get(f"{base_url}/models")
                 latency = int((time.monotonic() - start) * 1000)
 
@@ -114,7 +117,9 @@ class LMStudioProvider:
         base_url = self._get_base_url(profile)
 
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=profile.timeout_seconds, follow_redirects=False,
+            ) as client:
                 resp = await client.get(f"{base_url}/models")
                 resp.raise_for_status()
                 data = resp.json().get("data", [])
@@ -188,7 +193,9 @@ class LMStudioProvider:
             body["stop"] = settings.stop
 
         try:
-            async with httpx.AsyncClient(timeout=profile.timeout_seconds) as client:
+            async with httpx.AsyncClient(
+                timeout=profile.timeout_seconds, follow_redirects=False,
+            ) as client:
                 async with client.stream(
                     "POST",
                     f"{base_url}/chat/completions",

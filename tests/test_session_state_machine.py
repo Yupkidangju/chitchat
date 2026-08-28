@@ -119,3 +119,22 @@ class TestStateTransition:
         s = svc._transition(s, "archived")
         with pytest.raises(InvalidSessionTransitionError):
             svc._transition(s, "active")  # archived → active 불가
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recoverable_status", ["failed", "stopped"])
+    async def test_recoverable_session_reenters_stream_path(
+        self, recoverable_status: str,
+    ) -> None:
+        svc = _make_chat_service()
+        session = svc.create_session("세션", "cp_missing", "up_1")
+        session = svc._transition(session, "active")
+        session = svc._transition(session, "streaming")
+        session = svc._transition(session, recoverable_status)  # type: ignore[arg-type]
+        user = svc.save_user_message(session.id, "다시 시도")
+        errors: list[str] = []
+        await svc.start_stream(
+            session.id, lambda _chunk: None, lambda *_args: None,
+            errors.append, user_message_id=user.id,
+        )
+        assert errors == ["ChatProfile을 찾을 수 없습니다"]
+        assert svc.get_session(session.id).status == "failed"  # type: ignore[union-attr]

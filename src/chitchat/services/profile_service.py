@@ -22,6 +22,7 @@ from chitchat.db.models import (
 )
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.domain.ids import new_id
+from chitchat.domain.prompt_order import normalize_prompt_order
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ class ProfileService:
         skills: str = "",
         interests: str = "",
         weaknesses: str = "",
+        source_persona_json: str = "{}",
     ) -> AIPersonaRow:
         row = AIPersonaRow(
             id=existing_id or new_id("ai_"),
@@ -124,6 +126,7 @@ class ProfileService:
             skills=skills,
             interests=interests,
             weaknesses=weaknesses,
+            source_persona_json=source_persona_json,
         )
         saved = self._repos.ai_personas.upsert(row)
         logger.info("AIPersona 저장: %s", saved.name)
@@ -334,6 +337,13 @@ class ProfileService:
         existing_id: str | None = None,
     ) -> ChatProfileRow:
         now = datetime.now(timezone.utc).isoformat()
+        try:
+            raw_prompt_order = json.loads(prompt_order_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError("prompt_order_json은 유효한 JSON이어야 합니다.") from exc
+        prompt_order_json = json.dumps(
+            normalize_prompt_order(raw_prompt_order), ensure_ascii=False,
+        )
         row = ChatProfileRow(
             id=existing_id or new_id("cp_"),
             name=name,

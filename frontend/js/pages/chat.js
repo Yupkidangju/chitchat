@@ -10,7 +10,7 @@ import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../ap
 
 import { getState, setState } from '../store.js';
 
-import { loadSessions, showNewSessionModal } from './chat_session.js';
+import { loadOlderMessages, loadSessions, showNewSessionModal } from './chat_session.js';
 
 import { sendMessage, stopStreaming, showPromptSnapshot } from './chat_composer.js';
 
@@ -52,10 +52,14 @@ export async function renderChat(container) {
         </div>
         <div class="panel-tabs">
           <button class="panel-tab active" data-tab="state">🎭 상태</button>
+          <button class="panel-tab" data-tab="scene">🎬 장면</button>
           <button class="panel-tab" data-tab="inspector">🔍 Inspector</button>
         </div>
         <div class="panel-tab-body active" id="tab-state">
           <p class="text-secondary">세션을 선택하면 캐릭터 동적 상태가 표시됩니다.</p>
+        </div>
+        <div class="panel-tab-body" id="tab-scene">
+          <p class="text-secondary">세션을 선택하면 장면 상태가 표시됩니다.</p>
         </div>
         <div class="panel-tab-body" id="tab-inspector">
           <div class="inspector-empty">
@@ -108,15 +112,29 @@ export async function renderChat(container) {
       tab.classList.add('active');
       const targetId = 'tab-' + tab.dataset.tab;
       document.getElementById(targetId)?.classList.add('active');
+      if (tab.dataset.tab === 'scene') {
+        import('./chat_composer.js').then(mod => mod.refreshSceneState());
+      } else if (tab.dataset.tab === 'state') {
+        import('./chat_composer.js').then(mod => mod.refreshDynamicState());
+      }
     });
   });
 
-  // [v1.1.1] 프롬프트 Inspector 이벤트 위임
-  // 메시지 영역에서 data-prompt-msg-id 버튼 클릭 시 Inspector 표시
+  // [v1.1.1] 프롬프트 Inspector 및 턴 결과 이벤트 위임
   document.getElementById('chat-messages').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-prompt-msg-id]');
-    if (btn) {
-      showPromptSnapshot(btn.dataset.promptMsgId);
+    if (e.target.closest('#btn-load-older')) {
+      loadOlderMessages();
+      return;
+    }
+    const promptBtn = e.target.closest('[data-prompt-msg-id]');
+    if (promptBtn) {
+      showPromptSnapshot(promptBtn.dataset.promptMsgId);
+      return;
+    }
+    const turnBtn = e.target.closest('[data-turn-msg-id]');
+    if (turnBtn) {
+      import('./chat_composer.js').then(mod => mod.showTurnResult(turnBtn.dataset.turnMsgId));
+      return;
     }
   });
 }

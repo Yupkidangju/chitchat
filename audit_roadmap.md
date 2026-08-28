@@ -2,8 +2,8 @@
 
 ## 문서 메타
 
-- 문서 버전: `v1.1.1`
-- 상위 문서: `spec.md v1.1.1`
+- 문서 버전: `v1.1.3`
+- 상위 문서: `spec.md v1.1.3`
 - 목적: 이 문서는 구현 감사 프레임이다. "다음에 뭐 하지?"가 아니라 "지금 이 Phase를 넘겨도 되는가?"를 판단하게 해준다.
 
 ---
@@ -51,11 +51,11 @@
 
 ---
 
-## 3. Phase 1: 인프라 레이어 (Config, DB, Keyring)
+## 3. Phase 1: 인프라 레이어 (Config, DB, Secret 저장소)
 
 ### 목표
 
-OS별 앱 데이터 경로 결정, SQLite 엔진 생성, Alembic 마이그레이션 적용, Keyring 래퍼가 동작한다.
+OS별 앱 데이터 경로 결정, SQLite 엔진 생성, Alembic 마이그레이션 적용, 로컬 암호화 Secret 저장소가 동작한다.
 
 ### 구현 항목
 
@@ -69,7 +69,7 @@ OS별 앱 데이터 경로 결정, SQLite 엔진 생성, Alembic 마이그레이
 | P1-06 | `migrations.py`: 프로그래밍 방식 Alembic 실행 | S | `src/chitchat/db/migrations.py` |
 | P1-07 | `alembic/env.py` 실제 구현 | S | `alembic/env.py` |
 | P1-08 | 첫 Alembic revision 생성 | XS | `alembic/versions/` |
-| P1-09 | `key_store.py`: Keyring 래퍼 | S | `src/chitchat/secrets/key_store.py` |
+| P1-09 | `key_store.py`: 로컬 암호화 Secret 저장소 | S | `src/chitchat/secrets/key_store.py` |
 | P1-10 | `ids.py`: ULID 기반 ID 생성 | XS | `src/chitchat/domain/ids.py` |
 | P1-11 | `profiles.py`: Pydantic 도메인 모델 전체 | M | `src/chitchat/domain/profiles.py` |
 | P1-12 | `provider_contracts.py`: Provider 통신 타입 | S | `src/chitchat/domain/provider_contracts.py` |
@@ -80,7 +80,7 @@ OS별 앱 데이터 경로 결정, SQLite 엔진 생성, Alembic 마이그레이
 | 테스트 | 검증 대상 |
 |---|---|
 | `test_profile_validation.py` | Pydantic 모델 경계값 검증 (min_length, max_length, ge, le) |
-| `test_secret_storage_policy.py` | keyring set/get/delete 호출 패턴, DB에 평문 없음 |
+| `test_secret_storage_policy.py` | 로컬 암호화 저장소 set/get/delete, DB와 저장소 파일에 평문 없음 |
 | `test_repository_crud.py` | 각 테이블 insert/get/update/delete |
 
 ### 알고리즘 메모
@@ -99,7 +99,7 @@ OS별 앱 데이터 경로 결정, SQLite 엔진 생성, Alembic 마이그레이
 
 ### 체크포인트 판정
 
-✅ P1 완료: DB 생성 + 마이그레이션 + Repository CRUD + Keyring CRUD + Pydantic 검증 테스트 58개 전체 통과.
+✅ P1 완료: DB 생성 + 마이그레이션 + Repository CRUD + Secret 저장소 CRUD + Pydantic 검증 테스트 58개 전체 통과.
 
 ---
 
@@ -395,7 +395,7 @@ SC-06 UI 숨김은 v2 로드맵으로 연기 (도메인 검증만 통과).
 | `google-genai` SDK 변경 | Gemini provider 깨짐 | P2 | raw 메타데이터 저장, mapper 단위 테스트 |
 | OpenRouter `supported_parameters` 필드명 변경 | 파라미터 숨김 실패 | P2 | `supported_parameters`를 source of truth로 사용 |
 | LM Studio token limit 미제공 | 토큰 예산 부정확 | P2 | 기본값 `8192`/`2048` + 경고 배너 |
-| Keyring 백엔드 미사용 (Linux) | Key 저장 실패 | P1 | 에러 배너 + SecretService 설치 가이드 |
+| Secret 저장소 파일 손상 또는 권한 오류 | Key 저장 실패 | P1 | 에러 배너 + 앱 데이터 디렉토리 `secrets` 점검 안내 |
 | asyncio ↔ Qt 통합 불안정 | 스트리밍 UI 멈춤 | P5 | `qasync` 실패 시 Thread 대안 전환 |
 | 브라우저 호환성 차이 | UI 깨짐 | P9 | 모던 브라우저 권장 (Chrome/Firefox/Edge) |
 | 대량 채팅 히스토리 UI 성능 | UX 저하 | P5 | 가상화 리스트 또는 보이는 위젯만 렌더링 |
@@ -461,7 +461,7 @@ PySide6 → FastAPI+SPA 풀스택 전환을 완료하고, 데이터 무결성 �
 | P8 | 4 | L | ~72 |
 | P9 | 10 | XL | ~85 |
 
-전체 Task: 70개. MVP 도달까지 6 Phase, Vibe Fill 1 Phase, v1.0.0 풀스택 전환 1 Phase, v1.1.1 프론트엔드 강화 1 Phase.
+P10까지의 전체 Task: 70개. 이후 P11 10개, P12 7개가 완료되었고 P13 계획 12개를 더해 현재 추적 Task는 총 99개다.
 
 ---
 
@@ -498,3 +498,345 @@ PySide6 → FastAPI+SPA 풀스택 전환을 완료하고, 데이터 무결성 �
 ### 체크포인트 판정
 
 ✅ P10 완료: 이벤트 위임 전면 전환 + window 브릿지 완전 삭제 + 순환 import 해소 + NoCacheMiddleware. 213건 테스트 통과.
+
+---
+
+## 13. Phase 11: v1.1.2 6차 감사 및 보안 강화 Remediation
+
+### 목표
+
+`docs/audit/audit_report_1.md`, `docs/audit/audit_report_2.md`, `docs/audit/audit_report_3.md` 기술 감사 보고서에서 도출된 CORS 보안 위험 `(SEC-F001)` 및 CORS 테스트 멈춤(Hang) `(DBG-F004)`, 모델 프로필 JSON 검증 누락 및 Unknown Key 유입 차단 `(DBG-F001)`, 프론트엔드 Prompt Inspector `currentSessionId` 런타임 ReferenceError 수정, spec/designs의 모순적 UI 요구사항 정합성 일체화, e2e_acceptance 모호성 제거, 전역 문서 동기화를 완수하고 D3D Protocol 사양을 엄수한다.
+
+### 구현 항목
+
+| ID | 항목 | 크기 | 파일 |
+|---|---|---|---|
+| P11-01 | **CORS 자체 로컬 Origin 제한 (SEC-F001)** | S | `src/chitchat/api/app.py` |
+| P11-02 | **Model Profile settings_json Pydantic validation (DBG-F001)** | M | `src/chitchat/api/routes/profiles.py` |
+| P11-03 | **Prompt Inspector currentSessionId 예외 강건화** | S | `frontend/js/pages/chat_composer.js` |
+| P11-04 | **SC-06b 성공 기준 단일화 및 v2 로드맵 이연** | XS | `spec.md`, `README.md` |
+| P11-05 | **pyproject.toml 빌드 명세 동치화** | XS | `BUILD_GUIDE.md` |
+| P11-06 | **settings_json Unknown Key 차단 강건화 (DBG-F001)** | S | `src/chitchat/domain/provider_contracts.py` |
+| P11-07 | **CORS 차단/허용 자동 테스트 구축 (SEC-F001)** | S | `tests/test_cors.py` |
+| P11-08 | **spec/designs UI 숨김 명세 모순 해결 (IMP-F001)** | XS | `spec.md`, `designs.md` |
+| P11-09 | **CORS 테스트 hang 극복 격리 Mock App 설계 (DBG-F004)** | S | `tests/test_cors.py` |
+| P11-10 | **e2e_acceptance 내 모호한 UI 숨김 주석 및 클래스명 정교화 (IMP-F001)** | XS | `tests/test_e2e_acceptance.py` |
+
+### 검증 포인트
+
+- [x] CORS Allowlist 적용: `http://localhost:8000`, `http://127.0.0.1:8000` 등 지정 로컬 Origin 외부의 브라우저 CSRF 우회 공격 응답 노출 제한 및 Preflight 통제 검증
+- [x] Pydantic validator 연동: `settings_json`에 유효하지 않은 JSON 전송 시 API 레벨에서 Pydantic 422 에러 반환 검증
+- [x] `currentSessionId` 부재 시 Prompt Inspector 클릭 시 ReferenceError가 발생하지 않고, 부드러운 토스트 피드백 수신 후 조기 리턴 검증
+- [x] `.venv` 복구 및 `pyproject.toml` 블록 사양의 1:1 일치 여부 검증
+- [x] `settings_json` extra="forbid" 적용으로 알 수 없는 키 유입 시 422 상태 코드 차단 검증 (test_profile_validation.py)
+- [x] CORS 테스트 hang 문제 완전 해결: `TestClient` 구동 시 lifespan/Secret 저장소/DB lock 영향이 없는 격리 Mock App 구조 도입을 통한 0.1초대 초고속 CORS 검증 실증 완료 (tests/test_cors.py)
+- [x] e2e 테스트 주석 및 명칭 수정: `TestSC06_ParameterHiding` 클래스명과 한글 주석을 UI 숨김 대신 도메인 capability 스펙 준수를 단언하는 `TestSC06_DomainCapability`로 명확히 정교화 완료 (tests/test_e2e_acceptance.py)
+- [x] spec.md 및 designs.md 내 미지원 파라미터 숨김 요구사항의 v2 로드맵 이연 정합성 검증
+- [x] `ruff check .` 0 경고 통과 검증
+- [x] `mypy src/chitchat` 엄격한 타입 검사 0 이슈 통과 검증
+- [x] `pytest -q` 단위 및 수용 테스트 222개 전체 멈춤 없이 100% 초고속 PASS 검증 완료 (3.2초 소요)
+
+### 체크포인트 판정
+
+✅ Phase 11 완료: CORS 제한 및 자동 회귀 테스트 보완(lifespan 격리를 통한 hang 배제), Model Profile JSON 유효성 및 Unknown Key 차단 강건화, 프론트엔드 Inspector 버그 해결, 성공 기준 SC-06b 표기 명세 및 pyproject.toml 1:1 동기화, UI 숨김 모순 해결 완수, e2e 수용 테스트 모호성 정교화 완료. 222건의 인수 테스트 전체 멈춤 없이 통과 완료.
+
+---
+
+## 14. Phase 12: v1.1.3 9차 감사 Remediation
+
+### 목표
+
+`docs/audit/audit_report_1.md` 기술 감사 보고서에서 도출된 Major/Minor finding 7건을 완전히 해소한다. 런타임/배포/문서 버전 authority 동기화 `(IMP-F001)`, SC-06 완료/이연 상태의 명세 정합성 분리 `(IMP-F002)`, DB 마이그레이션 순서와 타입 시그니처 동기화 `(DBG-F001)`, CORS 정책의 AppSettings 단일 Source of Truth 추출 및 테스트 공유 `(DBG-F002)`, Secret 저장소 read-modify-write 동시성 보호 구현 및 회귀 테스트 수립 `(SEC-F001)`, keyring 제거에 따른 사용자 데이터 upgrade 정책 확정 및 진단 안내 구현 `(SEC-F002)`, CORS 보안 범위의 명세 현실화 `(SEC-F003)`, multi-pass 교차 정합성 완수 `(XPF-F001)`를 포함한 D3D Protocol을 완벽히 보장한다.
+
+### 구현 항목
+
+| ID | 항목 | 크기 | 파일 |
+|---|---|---|---|
+| P12-01 | **버전 Authority 동기화 (IMP-F001)** | XS | `pyproject.toml`, `src/chitchat/api/app.py` |
+| P12-02 | **SC-06a/b 완료 및 이연 명세 분리 (IMP-F002)** | XS | `implementation_summary.md` |
+| P12-03 | **DB 마이그레이션 순서 및 타입 일치 (DBG-F001)** | XS | `BUILD_GUIDE.md`, `spec.md` |
+| P12-04 | **CORS 단일 Source of Truth 및 테스트 공유 (DBG-F002)** | S | `settings.py`, `app.py`, `test_cors.py` |
+| P12-05 | **Secret 저장소 RMW 동시성 보호 및 테스트 (SEC-F001)** | M | `key_store.py`, `test_secret_storage_policy.py` |
+| P12-06 | **keyring 제거에 따른 API Key 재입력 유도 구현 (SEC-F002)** | M | `provider_service.py`, `chat_service.py`, `vibe_fill_service.py` |
+| P12-07 | **CORS 명세 및 cross-pass 정합성 현실화 (SEC-F003 / XPF-F001)** | XS | `DESIGN_DECISIONS.md`, `spec.md` |
+
+### 검증 포인트
+
+- [x] `pyproject.toml`과 FastAPI metadata, startup 로그의 버전이 v1.1.3으로 일치하고, 관련 문서들의 메타도 1.1.3으로 동기화되었는지 검증
+- [x] `implementation_summary.md`에서 SC-06a 완료와 SC-06b 이연이 분리 기재되었는지 검증
+- [x] `BUILD_GUIDE.md` 및 `spec.md` 부팅 체인이 실제 run_migrations(db_path) -> create_db_engine 순서와 함수 시그니처와 일치하는지 검증
+- [x] `AppSettings.cors_allow_origins` 단일 설정 상수를 사용하여 FastAPI 앱과 테스트 클라이언트가 CORS 정책을 완벽하게 공유하는지 검증
+- [x] `KeyStore` 내의 read-modify-write 전체에 대해 thread-lock 및 OS-level file-lock이 올바르게 획득되어 동시 수정 시 데이터 손실이 없는지 검증 (test_concurrent_set_operations_do_not_lose_data)
+- [x] DB에 `secret_ref`가 있으나 로컬 저장소에 키가 없는 경우(Stale Secret Reference), 백엔드가 API 호출 단계에서 유실/재입력 상태를 명확히 진단하고 `KeyStoreError` 오류 안내를 내보내는지 검증
+- [x] `ruff check .` 0 경고 통과 검증
+- [x] `mypy src/chitchat` 엄격한 타입 검사 0 이슈 통과 검증
+- [x] 단위 및 인수 테스트 전체 멈춤 없이 100% PASS 검증 완료
+
+### 체크포인트 판정
+
+✅ Phase 12 완료: 버전 Authority v1.1.3 일치화, SC-06a/b 명세 분리, DB 마이그레이션 순서 동기화, CORS allowlist 단일화 및 격리 테스트 공유, KeyStore RMW 동시성 락 탑재 및 회귀 테스트 수립, keyring 제거에 따른 Stale 비밀키 진단 에러 안내 구현 완료.
+
+---
+
+## 15. Phase 13: v1.2.0 TurnResult / SceneStatePatch
+
+### 15.1 Phase 목표
+
+사용자 입력으로만 진행되는 턴 기반 RP 구조를 유지하면서, assistant 응답마다 구조화된 턴 결과를 기록하고 세션별 현재 장면 상태를 revision 기반으로 영속화한다. 구현 기준은 `spec.md §19.1`과 DD-31이다.
+
+### 15.2 Phase 비목표
+
+- 백그라운드 시뮬레이션
+- 인벤토리/경제/전투/주사위
+- 세션 간 공유 세계
+- 수동 patch 편집, retry, rollback
+- 과거 대화 자동 역분석
+
+### 15.3 의존성 그래프
+
+```txt
+P13-01 문서 승인
+  ├─ P13-02 Scene 계약
+  └─ P13-03 Turn 계약
+       │
+       ▼
+P13-04 Migration/Repository
+       │
+       ▼
+P13-05 Transaction UoW
+  ├─ P13-06 Scene 적용기
+  └─ P13-07 Turn Analyzer
+       │
+       ▼
+P13-08 PostTurnProcessor
+       │
+       ▼
+P13-09 Chat/Prompt 통합
+       │
+       ▼
+P13-10 API/WebSocket
+       │
+       ▼
+P13-11 Inspector UI
+       │
+       ▼
+P13-12 수용/패키징/문서 감사
+```
+
+### 15.4 Task 목록
+
+#### P13-01 — 문서 계약 승인
+
+- 크기: XS
+- 선행: 없음
+- 변경 문서: `spec.md`, `designs.md`, `implementation_summary.md`, `DESIGN_DECISIONS.md`, `BUILD_GUIDE.md`, `audit_roadmap.md`, `README.md`, `CHANGELOG.md`
+- 작업:
+  - `SceneState`, `SceneStatePatch`, `TurnResult` 필드와 숫자 제한 동결
+  - 사용자 주도권, 후처리 실패, transaction 정책 승인
+  - DD-31 status를 Proposed → Accepted로 변경
+- Acceptance:
+  - [ ] 열린 구현 선택지 없이 모든 필드와 실패 상태가 정의됨
+  - [ ] TR-SC01~TR-SC12가 문서 간 동일함
+  - [ ] 사용자가 계획을 승인함
+- Verification: `rg "SceneState|SceneStatePatch|TurnResult|TR-SC"` 문서 교차 대조
+
+#### P13-02 — Scene 도메인 계약
+
+- 크기: M
+- 선행: P13-01
+- 파일: `domain/scene_state.py`, `tests/test_scene_state.py`
+- 작업: strict 모델, 배열/flag/disjoint set validator, default fixture 구현
+- Acceptance:
+  - [ ] unknown field, 중복, 초과 길이, invalid flag 거부
+  - [ ] 문서 초기 JSON이 model validation 통과
+  - [ ] 입력 배열 순서 보존
+- Verification: `.venv/bin/pytest -q tests/test_scene_state.py`
+
+#### P13-03 — TurnResult 도메인 계약
+
+- 크기: S
+- 선행: P13-01
+- 파일: `domain/turn_result.py`, `tests/test_turn_result.py`
+- 작업: outcome/status literal, 상태별 불변식, message/turn identity 구현
+- Acceptance:
+  - [ ] applied/no_change/failed 조합 검증
+  - [ ] 문자열 배열 16개/원소 500자 제한
+  - [ ] 문서 실데이터 validation 통과
+- Verification: `.venv/bin/pytest -q tests/test_turn_result.py`
+
+### Checkpoint A — 계약 동결
+
+- [ ] P13-02/P13-03 테스트 통과
+- [ ] ruff/mypy 통과
+- [ ] DB/API/UI 구현 전에 타입 재감사 완료
+
+#### P13-04 — DB migration 및 repository
+
+- 크기: M
+- 선행: Checkpoint A
+- 파일: `db/models.py`, `db/repositories.py`, 신규 Alembic revision, `tests/test_migrations.py`, `tests/test_repository_crud.py`
+- 작업: 두 테이블, FK/unique/index, 기존 session backfill, CRUD 구현
+- Acceptance:
+  - [ ] 신규/기존/partial DB fixture 처리
+  - [ ] 세션당 scene 1행, assistant당 result 1행
+  - [ ] 세션 삭제 cascade 검증
+- Verification: migration/repository test와 BUILD_GUIDE §12.4 SQL
+
+#### P13-05 — PostTurnUnitOfWork
+
+- 크기: M
+- 선행: P13-04
+- 파일: `db/repositories.py` 또는 신규 `db/post_turn_uow.py`, `tests/test_post_turn_transaction.py`
+- 작업: 한 SQLAlchemy transaction에서 result/scene/dynamic 저장, revision conditional update
+- Acceptance:
+  - [ ] 성공 시 세 종류 변경 1회 commit
+  - [ ] 어느 단계든 실패 시 전체 rollback
+  - [ ] revision conflict 시 0개 상태 변경
+- Verification: failure injection transaction tests
+
+### Checkpoint B — Persistence
+
+- [ ] fresh/legacy/partial migration 통과
+- [ ] rollback/revision 경쟁 테스트 통과
+- [ ] 기존 DB 232-test baseline 회귀 없음
+
+#### P13-06 — SceneStateService
+
+- 크기: M
+- 선행: P13-02, P13-05
+- 파일: `services/scene_state_service.py`, `tests/test_scene_state_service.py`
+- 작업: deep-copy 기반 고정 순서 patch 적용, reference resolver 주입
+- Acceptance:
+  - [ ] 입력 state 불변
+  - [ ] invalid character/event/no-op 거부
+  - [ ] valid patch revision 정확히 1 증가
+- Verification: TR-SC03, TR-SC06 unit tests
+
+#### P13-07 — TurnAnalyzer
+
+- 크기: M
+- 선행: P13-02, P13-03
+- 파일: `services/turn_analyzer.py`, `tests/test_turn_analyzer.py`
+- 작업: 분석 prompt, Provider request, strict parser, timeout/failure normalization
+- Acceptance:
+  - [ ] temperature 0.1/max 2048/timeout 30초 적용
+  - [ ] invalid JSON 재시도 없이 failed 결과
+  - [ ] 질문/가정/assistant 제안이 player commitment로 들어가지 않음
+- Verification: recorded/mocked fixture tests, TR-SC04/05
+
+#### P13-08 — PostTurnProcessor
+
+- 크기: M
+- 선행: P13-05, P13-06, P13-07
+- 파일: `services/post_turn_processor.py`, `services/dynamic_state_engine.py`, `tests/test_post_turn_transaction.py`
+- 작업: 단일 analyzer 결과를 scene/dynamic 후보로 변환하고 분석 실패 시 기존 keyword fallback 결과를 명시적으로 생성한 뒤 UoW 호출
+- Acceptance:
+  - [ ] applied/no_change/failed 세 경로 결정적
+  - [ ] 분석 실패 시 Scene update 0건, Dynamic update는 keyword fallback 결과만 허용
+  - [ ] 기존 DynamicState 분석 호출과 중복 LLM 호출 없음
+- Verification: TR-SC07/08 integration tests
+
+### Checkpoint C — Core turn processing
+
+- [ ] 한 사용자 메시지 → 한 TurnResult
+- [ ] 상태 변경 턴만 revision 증가
+- [ ] 후처리 실패에도 assistant message 보존, Dynamic keyword fallback 호환성 유지
+- [ ] 전체 backend test 통과
+
+#### P13-09 — ChatService 및 Prompt 통합
+
+- 크기: M
+- 선행: Checkpoint C
+- 파일: `services/chat_service.py`, `services/prompt_service.py`, 관련 tests
+- 작업: 현재 SceneState prompt 주입, assistant 저장 후 processor 호출, callback 결과 확장
+- Acceptance:
+  - [ ] 다음 턴 prompt가 최신 scene block 포함
+  - [ ] 빈 SceneState면 block 생략
+  - [ ] streaming/error/cancel 기존 상태 전이 회귀 없음
+- Verification: TR-SC09 및 session state tests
+
+#### P13-10 — REST 및 WebSocket 계약
+
+- 크기: M
+- 선행: P13-09
+- 파일: `api/routes/chat.py`, API/WebSocket tests
+- 작업: 두 GET endpoint, done payload 필드 추가, 404 규칙
+- Acceptance:
+  - [ ] Scene/Turn response가 spec과 동일
+  - [ ] 기존 done consumer 필드 유지
+  - [ ] failed 분석이 WebSocket error로 전송되지 않음
+- Verification: TR-SC01/02/07/11 API tests
+
+#### P13-11 — Inspector UI
+
+- 크기: M
+- 선행: P13-10
+- 파일: `frontend/js/pages/chat_composer.js`, `frontend/css/components.css`, 필요 시 chat 분리 모듈 1개, `designs.md`
+- 작업: CTA, 세 탭, badge, loading/404/failed, focus/keyboard 구현
+- Acceptance:
+  - [ ] Turn Result/현재 Scene을 읽기 전용으로 표시
+  - [ ] `innerHTML` 없이 외부 값을 렌더링
+  - [ ] 600px/1024px breakpoint와 keyboard 정책 충족
+- Verification: 실제 브라우저 수동 검사, DOM/이벤트 정적 검색
+
+#### P13-12 — 수용·패키징·문서 감사
+
+- 크기: M
+- 선행: P13-10, P13-11
+- 파일: `tests/test_e2e_acceptance.py`, 모든 관련 문서, build artifact
+- 작업: TR-SC01~12 수용, PyInstaller smoke, 완료 문서 전환
+- Acceptance:
+  - [ ] TR-SC01~12 전부 증거 연결
+  - [ ] ruff/mypy/pytest/PyInstaller 통과
+  - [ ] README 5개 언어에서 계획 → 구현 완료 전환
+- Verification: BUILD_GUIDE §12 전체
+
+### 15.5 병렬화 정책
+
+- 병렬 가능: P13-02와 P13-03
+- 계약 동결 후 병렬 가능: P13-06과 P13-07
+- 병렬 금지: P13-04 → P13-05 → P13-08 → P13-09 → P13-10
+- UI P13-11은 API schema가 동결된 뒤 별도 작업 가능
+
+### 15.6 위험요소 감사
+
+| ID | 위험 | Impact | 완화 | Gate |
+|---|---|---|---|---|
+| TR-R01 | LLM이 사용자 미선언 행동 확정 | High | player agency prompt + negative fixtures | P13-07 차단 |
+| TR-R02 | scene/dynamic 부분 commit | High | UoW transaction + failure injection | P13-05 차단 |
+| TR-R03 | revision lost update | High | conditional update | P13-05 차단 |
+| TR-R04 | 후처리 비용/지연 | Medium | 단일 호출, 30초, 2048 tokens, telemetry | Known risk |
+| TR-R05 | 기존 streaming 회귀 | High | assistant 선저장, WS regression | P13-09/10 차단 |
+| TR-R06 | blob schema drift | Medium | strict model + migration policy | P13-02/04 차단 |
+| TR-R07 | UI가 과거/현재 상태 혼동 | Medium | 탭 제목과 revision 표시 | P13-11 차단 |
+
+### 15.7 Phase 13 최종 Gate
+
+- Critical/Major audit finding 0건
+- TR-SC01~TR-SC12 전부 Verified
+- ruff/mypy 0건
+- pytest 기존 232건 포함 전체 통과
+- migration fresh/legacy/partial 통과
+- PyInstaller fresh app data smoke 통과
+
+## 16. Phase 14: multi-audit FIN-F001~FIN-F022 remediation
+
+> 상태: **기능 remediation 완료, 전체 audit gate HOLD**. `docs/audit/audit_report_9.md`는 280-test coder remediation evidence다. 2026-08-29 기준 독립 report 10은 FIN-F005/FIN-F012/DBG-F005를 Verified, FIN-F019/XPF-F003을 Open으로 판정했다. 이후에는 `docs/audit/`의 더 높은 번호 독립 read-only 보고서가 이 snapshot을 대체한다.
+
+1. 계약: AIPersona canonical identity, bounded continuity, strict PromptOrder, no_change/failed 의미를 spec §19.2와 DD-32에 동결한다.
+2. 데이터: 신규 session+SceneState transaction, DynamicState FK/unique/version CAS, TurnResult idempotency, durable failure, session graph delete, partial migration fail-stop을 검증한다.
+3. context: total allocator, bounded recent history/state/blob/input/output, exact role/message provenance, per-character update와 next-prompt reverse flow를 검증한다.
+4. security: WebSocket Origin/frame/rate, Provider URL egress, safe DOM, secret compensation을 검증한다.
+5. gate: FIN-F001~F022 ledger, ruff, mypy, no-cache pytest, diff check, build/smoke 증거를 새 재감사 보고서에 기록한다.
+- 후처리 최근 100 fixture 기준 schema parse 성공률 95% 이상
+- 코드와 8개 관련 문서 동기화
+
+### 16.1 현재 판정
+
+🟠 **HOLD** — 기능 gate(280 tests, legacy bounded preview, indexed multi-session hot path, build/packaged runtime)는 Verified다. 다만 FIN-F019/XPF-F003 문서 provenance 복구를 다음 numbered read-only re-audit에서 확인하기 전에는 전체 PASS를 선언하지 않는다.
+
+- [x] report 9를 coder remediation evidence로 분류
+- [x] 2026-08-29 기준 report 10 독립 HOLD snapshot 반영
+- [x] 고정 report 번호 대신 더 높은 번호의 독립 read-only 보고서가 대체하는 authority 규칙 적용
+- [x] 5개 대상 문서 검색 및 scoped diff check
+- [ ] `docs/audit/audit_report_11.md` read-only 재감사에서 FIN-F019/XPF-F003 재판정

@@ -12,7 +12,7 @@ import asyncio
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from chitchat.api.dependencies import (
@@ -23,13 +23,51 @@ from chitchat.api.dependencies import (
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.services.chat_service import ChatService
 from chitchat.services.dynamic_state_engine import DynamicStateEngine
+from chitchat.services.dynamic_state_engine import StateBlobError
+from chitchat.services.state_codec import SceneStateBlobError, decode_scene_state
+from chitchat.domain.scene import SceneState
+from chitchat.config.settings import AppSettings
+from chitchat.security.websocket import validate_websocket_peer
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
+def _bounded_content_preview(content: str, limit: int) -> tuple[str, bool, int]:
+    encoded = content.encode("utf-8")
+    original_size = len(encoded)
+    if original_size <= limit:
+        return content, False, original_size
+    preview = encoded[:limit].decode("utf-8", errors="ignore")
+    return preview, True, original_size
+
+
 # --- 요청/응답 스키마 ---
+
+class SceneStateResponse(SceneState):
+    persisted: bool
+
+
+class TurnResultResponse(BaseModel):
+    id: str
+    session_id: str
+    user_message_id: str
+    assistant_message_id: str
+    turn_number: int
+    summary: str
+    outcome: str
+    player_commitments: list[str]
+    npc_actions: list[str]
+    established_facts: list[str]
+    unresolved_hooks: list[str]
+    scene_patch: Any | None = None
+    analysis_status: str
+    analysis_error: str | None = None
+    dynamic_state_mode: str
+    source_scene_revision: int
+    applied_scene_revision: int | None = None
+    created_at_iso: str
 
 class SessionCreateRequest(BaseModel):
     """채팅 세션 생성 요청."""
@@ -58,7 +96,11 @@ class MessageResponse(BaseModel):
 
 class SendMessageRequest(BaseModel):
     """메시지 전송 요청."""
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=32768)
+
+
+class WebSocketCapabilityResponse(BaseModel):
+    capability: str
 
 
 # --- 엔드포인트 ---
@@ -98,31 +140,65 @@ async def create_session(
 
 @router.get("/sessions/{session_id}")
 async def get_session(
-    session_id: str, svc: ChatService = Depends(get_chat_service),
+    session_id: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    before: str | None = Query(default=None),
+    svc: ChatService = Depends(get_chat_service),
 ) -> dict[str, Any]:
-    """세션 상세 + 메시지 목록을 반환한다."""
+    """세션 상세와 bounded cursor message page를 반환한다."""
     session = svc.get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
 
-    messages = svc.get_session_messages(session_id)
+    try:
+        page, repository_has_more = svc.get_session_message_preview_page(
+            session_id, limit=limit, before_id=before,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    content_budget = 2 * 1024 * 1024
+    messages: list[dict[str, Any]] = []
+    used = 0
+    for message in reversed(page):
+        remaining = content_budget - used
+        if remaining <= 0:
+            break
+        preview, budget_truncated, _preview_size = _bounded_content_preview(
+            message.content, remaining,
+        )
+        preview_size = len(preview.encode("utf-8"))
+        messages.insert(0, {
+            "id": message.id,
+            "role": message.role,
+            "content": preview,
+            "content_truncated": message.content_truncated or budget_truncated,
+            "original_content_bytes": message.original_content_bytes,
+            "created_at": message.created_at,
+        })
+        used += preview_size
+        if budget_truncated:
+            break
+    has_more = repository_has_more or len(messages) < len(page)
     return {
         "id": session.id,
         "title": session.title,
         "status": session.status,
         "created_at": session.created_at,
-        "messages": [
-            {
-                "id": m.id,
-                "role": m.role,
-                "content": m.content,
-                "created_at": m.created_at,
-                # [v1.0.0] 프롬프트 Inspector — 스냅샷 JSON 포함
-                "prompt_snapshot_json": m.prompt_snapshot_json,
-            }
-            for m in messages
-        ],
+        "messages": messages,
+        "has_more": has_more,
+        "next_before": messages[0]["id"] if has_more and messages else None,
     }
+
+
+@router.post("/sessions/{session_id}/ws-capability")
+async def issue_ws_capability(
+    session_id: str, svc: ChatService = Depends(get_chat_service),
+) -> WebSocketCapabilityResponse:
+    try:
+        capability = svc.issue_ws_capability(session_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return WebSocketCapabilityResponse(capability=capability)
 
 
 @router.get("/sessions/{session_id}/messages/{message_id}/snapshot")
@@ -136,9 +212,8 @@ async def get_message_snapshot(
     assistant 메시지에만 스냅샷이 존재하며, 없으면 404를 반환한다.
     """
     import json
-    messages = svc.get_session_messages(session_id)
-    target = next((m for m in messages if m.id == message_id), None)
-    if not target:
+    target = svc.get_message(message_id)
+    if not target or target.session_id != session_id:
         raise HTTPException(status_code=404, detail="메시지를 찾을 수 없습니다")
     if not target.prompt_snapshot_json:
         raise HTTPException(status_code=404, detail="이 메시지에는 프롬프트 스냅샷이 없습니다")
@@ -175,7 +250,10 @@ async def get_dynamic_state(
             "message": "이 세션에 동적 상태가 아직 없습니다.",
         }
 
-    state = dse.decompress_state(ds_row.state_blob)
+    try:
+        state = dse.decompress_state(ds_row.state_blob)
+    except StateBlobError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "exists": True,
         "session_id": session_id,
@@ -217,6 +295,81 @@ async def get_dynamic_state(
     }
 
 
+@router.get("/sessions/{session_id}/scene-state", response_model=SceneStateResponse)
+async def get_scene_state(
+    session_id: str,
+    repos: RepositoryRegistry = Depends(get_repos),
+) -> SceneStateResponse:
+    """세션 ID로 현재 장면 상태를 가져온다. [v1.2.0]"""
+    session = repos.chat_sessions.get_by_id(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다.")
+
+    row = repos.scene_states.get_by_session_id(session_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="해당 세션에 장면 상태가 존재하지 않습니다.")
+
+    try:
+        scene_state = decode_scene_state(row.state_blob)
+    except SceneStateBlobError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return SceneStateResponse(
+        session_id=scene_state.session_id,
+        location=scene_state.location,
+        time_label=scene_state.time_label,
+        present_character_ids=scene_state.present_character_ids,
+        situation_summary=scene_state.situation_summary,
+        active_events=scene_state.active_events,
+        active_facts=scene_state.active_facts,
+        unresolved_hooks=scene_state.unresolved_hooks,
+        scene_flags=scene_state.scene_flags,
+        revision=scene_state.revision,
+        updated_turn=scene_state.updated_turn,
+        updated_at_iso=scene_state.updated_at_iso,
+        persisted=True,
+    )
+
+
+@router.get("/messages/{message_id}/turn-result", response_model=TurnResultResponse)
+async def get_turn_result(
+    message_id: str,
+    repos: RepositoryRegistry = Depends(get_repos),
+) -> TurnResultResponse:
+    """어시스턴트 메시지 ID로 턴 후처리 결과를 가져온다. [v1.2.0]"""
+    msg = repos.chat_messages.get_by_id(message_id)
+    if not msg:
+         raise HTTPException(status_code=404, detail="메시지를 찾을 수 없습니다.")
+
+    row = repos.turn_results.get_by_assistant_message_id(message_id)
+    if not row:
+         raise HTTPException(status_code=404, detail="해당 메시지에 턴 분석 결과가 존재하지 않습니다.")
+
+    import json
+    tr_data = json.loads(row.result_json)
+
+    return TurnResultResponse(
+        id=row.id,
+        session_id=row.session_id,
+        user_message_id=row.user_message_id,
+        assistant_message_id=row.assistant_message_id,
+        turn_number=tr_data.get("turn_number", 1),
+        summary=tr_data.get("summary", ""),
+        outcome=tr_data.get("outcome", "no_state_change"),
+        player_commitments=tr_data.get("player_commitments", []),
+        npc_actions=tr_data.get("npc_actions", []),
+        established_facts=tr_data.get("established_facts", []),
+        unresolved_hooks=tr_data.get("unresolved_hooks", []),
+        scene_patch=tr_data.get("scene_patch"),
+        analysis_status=row.analysis_status,
+        analysis_error=tr_data.get("analysis_error"),
+        dynamic_state_mode=tr_data.get("dynamic_state_mode", "ai"),
+        source_scene_revision=row.source_scene_revision,
+        applied_scene_revision=row.applied_scene_revision,
+        created_at_iso=row.created_at,
+    )
+
+
 @router.websocket("/ws/chat/{session_id}")
 async def chat_websocket(
     websocket: WebSocket,
@@ -245,13 +398,35 @@ async def chat_websocket(
     """
     import json
 
+    try:
+        validate_websocket_peer(
+            origin=websocket.headers.get("origin"),
+            client_host=websocket.client.host if websocket.client else None,
+            allowed_origins=set(AppSettings().cors_allow_origins),
+        )
+    except ValueError as exc:
+        await websocket.close(code=4403, reason=str(exc))
+        return
+
+    offered_protocols = [
+        value.strip()
+        for value in websocket.headers.get("sec-websocket-protocol", "").split(",")
+        if value.strip()
+    ]
+    capability = next((value for value in offered_protocols if value != "chitchat"), None)
+    if "chitchat" not in offered_protocols or not chat_service.consume_ws_capability(
+        session_id, capability,
+    ):
+        await websocket.close(code=4401, reason="유효한 session capability가 필요합니다.")
+        return
+
     # 세션 존재 확인
     session = chat_service.get_session(session_id)
     if not session:
         await websocket.close(code=4004, reason="세션을 찾을 수 없습니다")
         return
 
-    await websocket.accept()
+    await websocket.accept(subprotocol="chitchat")
 
     # [v1.1.1] 현재 스트리밍 태스크 추적
     streaming_task: asyncio.Task[None] | None = None
@@ -284,6 +459,7 @@ async def chat_websocket(
                 if receive_task in done_tasks:
                     # 스트리밍 중 메시지 수신 — cancel인지 확인
                     data = receive_task.result()
+                    chat_service.check_ws_frame(session_id, data)
                     try:
                         msg = json.loads(data)
                         if isinstance(msg, dict) and msg.get("type") == "cancel":
@@ -304,6 +480,7 @@ async def chat_websocket(
                 # 스트리밍 중이 아님 — 일반 receive loop
                 streaming_task = None  # 완료된 task 정리
                 data = await websocket.receive_text()
+                chat_service.check_ws_frame(session_id, data)
 
                 # [v1.1.1] cancel 메시지가 스트리밍 종료 후 도착했으면 무시
                 try:
@@ -313,35 +490,12 @@ async def chat_websocket(
                 except (json.JSONDecodeError, TypeError):
                     pass
 
-                # 사용자 메시지 저장
-                chat_service.save_user_message(session_id, data)
-
-                # ChatProfile 존재 여부에 따라 AI 스트리밍 또는 에코 모드 결정
-                session = chat_service.get_session(session_id)
-                has_profile = bool(
-                    session
-                    and session.chat_profile_id
-                    and session.user_persona_id
+                streaming_task = asyncio.create_task(
+                    _stream_ai_response(websocket, chat_service, session_id, data),
                 )
-
-                if has_profile:
-                    # [v1.1.1] 실제 AI 스트리밍 — Task로 생성 후 다음 루프에서 동시 대기
-                    streaming_task = asyncio.create_task(
-                        _stream_ai_response(websocket, chat_service, session_id),
-                    )
-                    # Task를 await하지 않고 루프 상단의 동시 대기로 넘어감
-                else:
-                    # ChatProfile 미설정 시 에코 모드 폴백
-                    echo_response = f"[에코] {data}"
-                    chat_service.save_assistant_message(session_id, echo_response)
-                    await websocket.send_json({
-                        "type": "chunk",
-                        "content": echo_response,
-                    })
-                    await websocket.send_json({
-                        "type": "done",
-                        "content": "",
-                    })
+    except ValueError as exc:
+        logger.warning("WebSocket 정책 위반: 세션=%s, 이유=%s", session_id, exc)
+        await websocket.close(code=1008, reason=str(exc))
     except WebSocketDisconnect:
         logger.info("WebSocket 연결 종료: 세션 %s", session_id)
     finally:
@@ -359,6 +513,7 @@ async def _stream_ai_response(
     websocket: WebSocket,
     chat_service: Any,
     session_id: str,
+    user_content: str,
 ) -> None:
     """ChatService.start_stream()을 WebSocket 콜백으로 연결한다.
 
@@ -381,15 +536,25 @@ async def _stream_ai_response(
             loop,
         )
 
-    def on_finish(full_text: str, usage: dict[str, object] | None, message_id: str) -> None:
+    def on_finish(
+        full_text: str,
+        usage: dict[str, object] | None,
+        message_id: str,
+        turn_result_status: str,
+        scene_revision: int
+    ) -> None:
         """스트리밍 완료 시 done 메시지를 전송한다.
 
-        [v1.0.0] message_id를 포함하여 프론트엔드가 Inspector 스냅샷을 조회할 수 있게 한다.
+        [v1.2.0] turn_result_status와 scene_revision을 포함하여 WebSocket done 이벤트를 전송한다.
         """
         asyncio.run_coroutine_threadsafe(
             websocket.send_json({
-                "type": "done", "content": "", "usage": usage,
+                "type": "done",
+                "content": "",
+                "usage": usage,
                 "message_id": message_id,
+                "turn_result_status": turn_result_status,
+                "scene_revision": scene_revision,
             }),
             loop,
         )
@@ -406,7 +571,9 @@ async def _stream_ai_response(
 
     # 스트리밍 실행 — start_stream은 async이므로 직접 await
     try:
-        await chat_service.start_stream(session_id, on_chunk, on_finish, on_error)
+        await chat_service.start_user_turn(
+            session_id, user_content, on_chunk, on_finish, on_error,
+        )
     except asyncio.CancelledError:
         # [v1.1.1] 스트리밍 취소 시 stopped 메시지 전송
         logger.info("스트리밍 취소 완료: 세션 %s", session_id)
@@ -418,4 +585,3 @@ async def _stream_ai_response(
     except Exception as e:
         logger.error("AI 스트리밍 예외: %s", e)
         await websocket.send_json({"type": "error", "content": str(e)})
-

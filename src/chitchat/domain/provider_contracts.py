@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 
 
 # --- 열거 타입 ---
@@ -54,7 +54,7 @@ ParameterName = Literal[
 class ProviderProfileData(BaseModel):
     """Provider 등록 정보. DB에 저장되는 Provider 프로필 데이터.
 
-    secret_ref는 keyring의 참조 키이며, 실제 API Key는 이 모델에 포함되지 않는다.
+    secret_ref는 로컬 암호화 저장소의 참조 키이며, 실제 API Key는 이 모델에 포함되지 않는다.
     base_url은 OpenRouter/LM Studio에서 사용하고, Gemini는 None이다.
     """
     id: str
@@ -111,10 +111,13 @@ class ModelGenerationSettings(BaseModel):
     각 파라미터가 None이면 Provider 기본값을 사용한다.
     max_output_tokens만 기본값 1024가 있다.
     """
+    model_config = ConfigDict(extra="forbid")
+    """[v1.1.2] settings_json API 검증 시 8대 표준 파라미터 외의 알 수 없는 키 주입을 422로 거부하기 위해 추가 필드를 엄격히 금지함 (SEC-F001/DBG-F001 대응)"""
+
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     top_k: int | None = Field(default=None, ge=1, le=500)
-    max_output_tokens: int = Field(default=1024, ge=1)
+    max_output_tokens: int = Field(default=1024, ge=1, le=65536)
     presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     seed: int | None = None

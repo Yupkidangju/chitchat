@@ -21,6 +21,7 @@ from chitchat.domain.provider_contracts import (
 )
 from chitchat.providers.registry import ProviderRegistry
 from chitchat.secrets.key_store import KeyStore
+from chitchat.security.provider_urls import validate_provider_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -64,14 +65,14 @@ class ProviderService:
         timeout_seconds: int = 60,
         existing_id: str | None = None,
     ) -> ProviderProfileRow:
-        """Provider 프로필을 저장하고, API Key가 있으면 keyring에 저장한다.
+        """Provider 프로필을 저장하고, API Key가 있으면 로컬 암호화 저장소에 저장한다.
 
         기존 ID가 주어지면 업데이트, 없으면 새로 생성한다.
 
         Args:
             name: Provider 이름.
             provider_kind: Provider 종류.
-            api_key: API Key (Gemini/OpenRouter). None이면 keyring 저장 생략.
+            api_key: API Key (Gemini/OpenRouter). None이면 secret 저장 생략.
             base_url: 커스텀 base URL (OpenRouter/LM Studio).
             timeout_seconds: 타임아웃 (초).
             existing_id: 기존 Provider ID (업데이트 시).
@@ -80,15 +81,24 @@ class ProviderService:
             저장된 ProviderProfileRow.
         """
         profile_id = existing_id or new_id("prov_")
+        existing_profile = self._repos.providers.get_by_id(existing_id) if existing_id else None
+        if existing_profile and existing_profile.provider_kind != provider_kind:
+            raise ValueError("Provider 종류는 생성 후 변경할 수 없습니다. 새 프로필을 생성하세요.")
+        base_url = validate_provider_base_url(provider_kind, base_url)
+        existing_secret: str | None = None
+        if existing_id and api_key:
+            existing_row = existing_profile
+            if existing_row and existing_row.secret_ref:
+                existing_secret = self._key_store.get_key(existing_id, existing_row.provider_kind)
 
-        # API Key를 keyring에 저장
+        # API Key를 로컬 암호화 저장소에 저장
         secret_ref: str | None = None
         if api_key and provider_kind != "lm_studio":
             secret_ref = self._key_store.set_key(profile_id, provider_kind, api_key)
             logger.info("API Key 저장 완료: %s", profile_id)
         elif existing_id:
             # 업데이트 시 기존 secret_ref 유지
-            existing = self._repos.providers.get_by_id(existing_id)
+            existing = existing_profile
             if existing:
                 secret_ref = existing.secret_ref
 
@@ -102,12 +112,20 @@ class ProviderService:
             timeout_seconds=timeout_seconds,
         )
 
-        saved = self._repos.providers.upsert(row)
+        try:
+            saved = self._repos.providers.upsert(row)
+        except Exception:
+            if api_key and provider_kind != "lm_studio":
+                if existing_secret is not None:
+                    self._key_store.set_key(profile_id, provider_kind, existing_secret)
+                else:
+                    self._key_store.delete_key(profile_id, provider_kind)
+            raise
         logger.info("Provider 저장 완료: %s (%s)", saved.name, saved.provider_kind)
         return saved
 
     def delete_provider(self, id_: str) -> bool:
-        """[v1.0.0] Provider를 삭제하고, keyring에서 API Key도 삭제한다.
+        """[v1.1.3] Provider를 삭제하고, 로컬 암호화 저장소에서 API Key도 삭제한다.
 
         ModelProfile이 이 Provider를 참조 중이면 삭제를 차단한다.
         """
@@ -122,25 +140,26 @@ class ProviderService:
             msg = f"Provider가 {len(refs)}개 모델 프로필에서 사용 중: {', '.join(refs[:3])}"
             raise ValueError(msg)
 
-        # keyring에서 API Key 삭제
+        # 로컬 암호화 저장소에서 API Key 삭제
+        stored_secret: str | None = None
         if provider.secret_ref and provider.provider_kind != "lm_studio":
-            try:
-                self._key_store.delete_key(id_, provider.provider_kind)
-            except Exception as e:
-                logger.warning("API Key 삭제 실패 (계속 진행): %s", e)
+            stored_secret = self._key_store.get_key(id_, provider.provider_kind)
+            self._key_store.delete_key(id_, provider.provider_kind)
 
-        # 모델 캐시 삭제
-        self._repos.model_cache.delete_by_provider(id_)
-
-        # Provider 삭제
-        return self._repos.providers.delete_by_id(id_)
+        try:
+            self._repos.model_cache.delete_by_provider(id_)
+            return self._repos.providers.delete_by_id(id_)
+        except Exception:
+            if stored_secret is not None:
+                self._key_store.set_key(id_, provider.provider_kind, stored_secret)
+            raise
 
     # --- 연결 테스트 ---
 
     async def test_connection(self, id_: str) -> ProviderHealth:
         """Provider 연결을 테스트한다.
 
-        keyring에서 API Key를 가져와 adapter의 validate_connection을 호출한다.
+        로컬 암호화 저장소에서 API Key를 가져와 adapter의 validate_connection을 호출한다.
         """
         provider = self._repos.providers.get_by_id(id_)
         if not provider:
@@ -155,6 +174,12 @@ class ProviderService:
         api_key: str | None = None
         if provider.provider_kind != "lm_studio" and provider.secret_ref:
             api_key = self._key_store.get_key(id_, provider.provider_kind)
+            if api_key is None:
+                from chitchat.secrets.key_store import KeyStoreError
+                raise KeyStoreError(
+                    "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                    "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                )
 
         profile = _row_to_profile_data(provider)
         adapter = self._providers.get(provider.provider_kind)  # type: ignore[arg-type]
@@ -182,6 +207,12 @@ class ProviderService:
         api_key: str | None = None
         if provider.provider_kind != "lm_studio" and provider.secret_ref:
             api_key = self._key_store.get_key(id_, provider.provider_kind)
+            if api_key is None:
+                from chitchat.secrets.key_store import KeyStoreError
+                raise KeyStoreError(
+                    "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                    "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                )
 
         profile = _row_to_profile_data(provider)
         adapter = self._providers.get(provider.provider_kind)  # type: ignore[arg-type]
@@ -235,7 +266,7 @@ def _row_to_profile_data(row: ProviderProfileRow) -> ProviderProfileData:
         id=row.id,
         name=row.name,
         provider_kind=row.provider_kind,  # type: ignore[arg-type]
-        base_url=row.base_url,
+        base_url=validate_provider_base_url(row.provider_kind, row.base_url),
         secret_ref=row.secret_ref,
         enabled=bool(row.enabled),
         timeout_seconds=row.timeout_seconds,

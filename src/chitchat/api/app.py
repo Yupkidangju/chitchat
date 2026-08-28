@@ -22,6 +22,7 @@ from chitchat.config.paths import ensure_app_dirs
 from chitchat.db.engine import create_db_engine, create_session_factory
 from chitchat.db.migrations import run_migrations
 from chitchat.i18n.translator import Translator
+from chitchat import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +97,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from chitchat.services.profile_service import ProfileService
 
     repos = RepositoryRegistry(session_factory)
-    key_store = KeyStore()
+    key_store = KeyStore(APP_DATA_DIR)
     provider_registry = ProviderRegistry()
     provider_service = ProviderService(repos, provider_registry, key_store)
     prompt_service = PromptService(repos)
     dynamic_state_engine = DynamicStateEngine()
-    # [v1.0.0] ChatService에 DynamicStateEngine을 주입하여 스트리밍 후 자동 갱신
+    # [v1.2.0] ChatService에 PostTurnAnalyzer 및 DynamicStateEngine 주입
+    from chitchat.services.post_turn_analyzer import PostTurnAnalyzer
+    post_turn_analyzer = PostTurnAnalyzer(
+        repos, provider_registry, key_store, dynamic_state_engine
+    )
     chat_service = ChatService(
-        repos, provider_registry, key_store, prompt_service, dynamic_state_engine,
+        repos, provider_registry, key_store, prompt_service, dynamic_state_engine, post_turn_analyzer
     )
     vibe_fill_service = VibeFillService(repos, provider_registry, key_store)
     profile_service = ProfileService(repos)
@@ -120,7 +125,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.dynamic_state_engine = dynamic_state_engine
     app.state.profile_service = profile_service
 
-    logger.info("chitchat v1.0.0 서버 시작 — DB: %s", db_path)
+    logger.info("chitchat v%s 서버 시작 — DB: %s", __version__, db_path)
 
     yield
 
@@ -133,28 +138,45 @@ def create_app() -> FastAPI:
     """FastAPI 앱 인스턴스를 생성하고 라우터를 등록한다."""
     app = FastAPI(
         title="chitchat",
-        version="1.0.0",
+        version=__version__,
         description="VibeSmith-powered dynamic persona AI roleplay chat platform",
         lifespan=lifespan,
     )
 
     # CORS 설정 (로컬 개발용)
+    # [v1.1.2] 보안 결함 수정 (SEC-F001): 무인증 로컬 API의 외부 CSRF 공격 표면을 차단하기 위해 CORS 허용 Origin을 자체 로컬 Origin으로 제한함
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_settings.cors_allow_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+        async def dispatch(
+            self, request: Request, call_next: typing.Callable[..., typing.Awaitable[Response]]
+        ) -> Response:
+            response: Response = await call_next(request)
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+                "img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            )
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            return response
+
+    app.add_middleware(SecurityHeadersMiddleware)
+
     # [v1.1.1] 개발 환경에서 정적 파일 캐시 방지 미들웨어
     # 브라우저가 오래된 JS/CSS를 캐시하여 변경이 반영되지 않는 문제를 방지한다.
     import sys
     if not getattr(sys, "frozen", False):
-        from starlette.middleware.base import BaseHTTPMiddleware
-        from starlette.requests import Request
-        from starlette.responses import Response
-
         class NoCacheMiddleware(BaseHTTPMiddleware):
             """정적 파일(JS/CSS)에 Cache-Control: no-store 헤더를 추가한다."""
             async def dispatch(

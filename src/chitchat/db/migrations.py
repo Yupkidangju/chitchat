@@ -39,6 +39,13 @@ else:
 # v0.2.0에서 ai_personas에 추가된 확장 필드 목록 (stamp 판별용)
 _V020_COLUMNS = {"age", "gender", "appearance", "backstory",
                  "relationships", "skills", "interests", "weaknesses"}
+_INITIAL_TABLES = {
+    "ai_personas", "lorebooks", "provider_profiles", "user_personas", "worldbooks",
+    "lore_entries", "model_cache", "model_profiles", "world_entries", "chat_profiles",
+    "chat_sessions", "chat_messages",
+}
+_DYNAMIC_TABLES = {"persona_cards", "dynamic_states", "memories"}
+_TURN_TABLES = {"scene_states", "turn_results"}
 
 
 def run_migrations(db_path: Path) -> None:
@@ -69,8 +76,22 @@ def run_migrations(db_path: Path) -> None:
             cursor.execute("PRAGMA table_info(ai_personas)")
             existing_cols = {row[1] for row in cursor.fetchall()}
             has_v020_cols = _V020_COLUMNS.issubset(existing_cols)
+            if not _INITIAL_TABLES.issubset(tables):
+                missing = sorted(_INITIAL_TABLES - tables)
+                raise RuntimeError(f"partial DB topology: 초기 테이블 누락 {missing}")
+            has_dynamic = _DYNAMIC_TABLES.issubset(tables)
+            has_turn = _TURN_TABLES.issubset(tables)
+            if (tables & _DYNAMIC_TABLES and not has_dynamic) or (tables & _TURN_TABLES and not has_turn):
+                raise RuntimeError("partial DB topology: revision table 집합이 불완전합니다.")
             needs_stamp = True
-            stamp_target = "head" if has_v020_cols else "792a1c255924"
+            if has_turn:
+                stamp_target = "a1c6a13881f4"
+            elif has_dynamic:
+                stamp_target = "947fb5f9abf0"
+            elif has_v020_cols:
+                stamp_target = "c31a068a8668"
+            else:
+                stamp_target = "792a1c255924"
     finally:
         conn.close()
 
@@ -80,19 +101,9 @@ def run_migrations(db_path: Path) -> None:
 
     # alembic_version 테이블이 없는 기존 DB에 대한 호환성 처리
     if needs_stamp:
-        if stamp_target == "head":
-            logger.info(
-                "Partial DB 감지: v0.2 컬럼이 이미 존재하나 alembic_version 없음. "
-                "head로 직접 스탬프합니다.",
-            )
-        else:
-            logger.info(
-                "기존 v0.1 DB 감지: Alembic 버전 상태를 "
-                "초기 스키마(%s)로 스탬프합니다.", stamp_target,
-            )
+        logger.info("기존 DB topology를 완전 revision %s로 스탬프합니다.", stamp_target)
         command.stamp(alembic_cfg, stamp_target)
 
     logger.info("Alembic 마이그레이션 시작: %s", url)
     command.upgrade(alembic_cfg, "head")
     logger.info("Alembic 마이그레이션 완료.")
-

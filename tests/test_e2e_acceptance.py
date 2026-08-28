@@ -29,7 +29,7 @@ class TestSC01_ProviderCreate:
         repos = _make_repos()
         pr = ProviderRegistry()
         ks = MagicMock(spec=KeyStore)
-        ks.set_key.return_value = "keyring_ref_placeholder"
+        ks.set_key.return_value = "secret_ref_placeholder"
         svc = ProviderService(repos, pr, ks)
         for kind in ["gemini", "openrouter", "lm_studio"]:
             p = svc.save_provider(name=f"Test {kind}", provider_kind=kind,
@@ -44,20 +44,24 @@ class TestSC02_KeyNotPlaintext:
         repos = _make_repos()
         pr = ProviderRegistry()
         ks = MagicMock(spec=KeyStore)
-        ks.set_key.return_value = "keyring_ref_gemini"
+        ks.set_key.return_value = "secret_ref_gemini"
         svc = ProviderService(repos, pr, ks)
         svc.save_provider(name="Gemini", provider_kind="gemini", api_key="SUPER_SECRET_KEY_123")
         # DB에서 Provider 직접 조회
         providers = repos.providers.get_all()
         for p in providers:
-            # secret_ref는 keyring 참조 키이지 실제 API Key가 아님
+            # secret_ref는 로컬 암호화 저장소 참조 키이지 실제 API Key가 아님
             assert p.secret_ref != "SUPER_SECRET_KEY_123"
-            # secret_ref는 None이 아님 (keyring에 저장되었음을 의미)
+            # secret_ref는 None이 아님 (secret 저장소에 저장되었음을 의미)
             assert p.secret_ref is not None
 
 
-class TestSC06_ParameterHiding:
-    """SC-06: 미지원 파라미터 UI 숨김. capability의 supported_parameters 기반."""
+class TestSC06_DomainCapability:
+    """SC-06: 도메인 기능 명세(Model Capability)에 정의된 지원 파라미터 필터링 정합성 검증. [v1.1.2]
+
+    spec.md §2.2 및 designs.md의 이연된 명세에 준하여, 도메인 스펙 모델(ModelCapability)이
+    제공하는 supported_parameters 화이트리스트 필터링 사상이 정확히 동작하는지 검증한다.
+    """
     def test_unsupported_param_excluded(self) -> None:
         from chitchat.domain.provider_contracts import ModelCapability
         cap = ModelCapability(
@@ -68,10 +72,11 @@ class TestSC06_ParameterHiding:
             supports_streaming=True, supports_system_prompt=True,
             supports_json_mode=False, raw={},
         )
-        # UI는 supported_parameters에 없는 파라미터를 숨겨야 한다
+        # ModelCapability 도메인 모델은 허용된 파라미터와 지원하지 않는 파라미터를 정확하게 식별해야 한다
         assert "temperature" in cap.supported_parameters
         assert "top_k" not in cap.supported_parameters
         assert "frequency_penalty" not in cap.supported_parameters
+
 
 
 class TestSC07_LorebookMatching:
@@ -152,13 +157,13 @@ class TestSC10_BuildReady:
             importlib.import_module(mod)
 
     def test_pyproject_version(self) -> None:
-        """pyproject.toml의 버전이 1.0.0인지 확인한다."""
+        """pyproject.toml의 버전이 1.1.3인지 확인한다."""
         import tomllib
         from pathlib import Path
         toml_path = Path(__file__).parent.parent / "pyproject.toml"
         with open(toml_path, "rb") as f:
             data = tomllib.load(f)
-        assert data["project"]["version"] == "1.0.0"
+        assert data["project"]["version"] == "1.1.3"
 
     def test_required_docs_exist(self) -> None:
         """필수 문서 파일이 존재하는지 확인한다."""
@@ -335,5 +340,4 @@ class TestSC12_AIAnalysis:
         assert result is not None
         assert result["relationship_changes"]["trust"] == 10
         assert result["relationship_changes"]["familiarity"] == -10
-
 

@@ -3,7 +3,7 @@
 //
 // Provider 선택 → 캐시된 모델 목록 → ModelProfile CRUD를 처리한다.
 
-import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
 
 /**
  * 모델 설정 페이지를 렌더링한다.
@@ -143,12 +143,10 @@ async function showModelProfileForm() {
     try {
       const models = await apiGet(`/providers/${providerId}/models`);
       if (models.length === 0) {
-        modelSelect.innerHTML = '<option value="">캐시된 모델이 없습니다 — 먼저 모델을 가져오세요</option>';
+        populateModelSelect(modelSelect, [], '캐시된 모델이 없습니다 — 먼저 모델을 가져오세요');
         modelSelect.disabled = true;
       } else {
-        modelSelect.innerHTML = models.map(m =>
-          `<option value="${m.model_id}">${escapeHtml(m.display_name || m.model_id)}</option>`
-        ).join('');
+        populateModelSelect(modelSelect, models);
         modelSelect.disabled = false;
       }
     } catch {
@@ -190,5 +188,4 @@ async function deleteModelProfile(id) {
     showToast(`삭제 실패: ${err.message}`, 'error', 5000);
   }
 }
-
 

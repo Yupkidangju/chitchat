@@ -11,6 +11,9 @@ from chitchat.domain.lorebook_matcher import match_lore_entries
 from chitchat.domain.profiles import LoreEntryData
 from chitchat.domain.prompt_assembler import assemble_prompt
 from chitchat.domain.prompt_blocks import AssembledPrompt, PromptBlock
+from chitchat.domain.prompt_order import prompt_order_tuples
+from chitchat.services.dynamic_state_engine import DynamicStateEngine
+from chitchat.services.state_codec import decode_scene_state
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,7 @@ class PromptService:
         context_budget: int,
         max_output_tokens: int = 2048,
         history_message_ids: list[str] | None = None,
+        session_id: str | None = None,
     ) -> AssembledPrompt:
         """ChatProfile 기반으로 프롬프트를 조립한다.
 
@@ -42,6 +46,7 @@ class PromptService:
             max_output_tokens: 최대 출력 토큰 수.
             history_message_ids: 히스토리 메시지 ID 리스트 (history_messages와 동일 순서).
                 전달 시 잘린 메시지의 ID를 AssembledPrompt.truncated_history_message_ids에 기록한다.
+            session_id: 세션 ID (장면 상태를 불러와 프롬프트에 덧붙이기 위해 사용).
 
         Returns:
             조립 완료된 AssembledPrompt.
@@ -51,11 +56,38 @@ class PromptService:
         if not cp:
             raise ValueError(f"ChatProfile을 찾을 수 없습니다: {chat_profile_id}")
 
+        # SceneState 로드 및 덧붙이기
+        scene_text = ""
+        if session_id:
+            scene_row = self._repos.scene_states.get_by_session_id(session_id)
+            if scene_row:
+                state = decode_scene_state(scene_row.state_blob)
+                state_data = state.model_dump()
+
+                parts = ["[현재 장면 상태(SceneState)]"]
+                if state_data.get("location"):
+                    parts.append(f"- 장소: {state_data['location']}")
+                if state_data.get("time_label"):
+                    parts.append(f"- 시간대: {state_data['time_label']}")
+                if state_data.get("present_character_ids"):
+                    parts.append(f"- 등장 캐릭터: {', '.join(state_data['present_character_ids'])}")
+                if state_data.get("situation_summary"):
+                    parts.append(f"- 상황 요약: {state_data['situation_summary']}")
+                if state_data.get("active_events"):
+                    parts.append(f"- 활성 이벤트: {', '.join(state_data['active_events'])}")
+                if state_data.get("active_facts"):
+                    parts.append(f"- 확정 사실: {', '.join(state_data['active_facts'])}")
+                if state_data.get("unresolved_hooks"):
+                    parts.append(f"- 미해결 훅: {', '.join(state_data['unresolved_hooks'])}")
+                if state_data.get("scene_flags"):
+                    flags_str = ", ".join(f"{k}={v}" for k, v in state_data["scene_flags"].items())
+                    parts.append(f"- 장면 플래그: {flags_str}")
+
+                scene_text = "\n".join(parts)
+
         # prompt_order 파싱
         raw_order = json.loads(cp.prompt_order_json)
-        prompt_order: list[tuple[str, bool]] = [
-            (item["kind"], item["enabled"]) for item in raw_order
-        ]
+        prompt_order = prompt_order_tuples(raw_order)
 
         # UserPersona 텍스트
         up_text: str | None = None
@@ -105,6 +137,19 @@ class PromptService:
                 ai_parts.append("\n".join(lines))
         ai_text = "\n\n".join(ai_parts) if ai_parts else None
 
+        dynamic_parts: list[str] = []
+        if session_id:
+            state_engine = DynamicStateEngine()
+            for aid in ai_ids:
+                row = self._repos.dynamic_states.get_by_character_session(aid, session_id)
+                persona = self._repos.ai_personas.get_by_id(aid)
+                if row is not None and persona is not None:
+                    dynamic_state = state_engine.decompress_state(row.state_blob)
+                    dynamic_parts.append(
+                        state_engine.build_dynamic_prompt_block(dynamic_state, persona.name)
+                    )
+        dynamic_state_text = "\n\n".join(dynamic_parts) if dynamic_parts else None
+
         # Worldbook 블록
         wb_ids = json.loads(cp.worldbook_ids_json)
         wb_blocks: list[PromptBlock] = []
@@ -134,10 +179,12 @@ class PromptService:
         recent_texts.append(current_input)
         lb_blocks = match_lore_entries(all_lore_entries, recent_texts)
 
+        system_base_full = f"{cp.system_base}\n\n{scene_text}" if scene_text else cp.system_base
+
         # 조립
         assembled = assemble_prompt(
-            prompt_order=prompt_order,  # type: ignore[arg-type]
-            system_base=cp.system_base,
+            prompt_order=prompt_order,
+            system_base=system_base_full,
             user_persona_text=up_text,
             ai_persona_text=ai_text,
             worldbook_blocks=wb_blocks,
@@ -147,6 +194,7 @@ class PromptService:
             context_budget=context_budget,
             max_output_tokens=max_output_tokens,
             history_message_ids=history_message_ids,
+            dynamic_state_text=dynamic_state_text,
         )
 
         # [v0.1.4] spec §12.6: matched_lore_entry_ids를 lorebook 블록의 source_id에서 수집

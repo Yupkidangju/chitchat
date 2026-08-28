@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
+from chitchat import __version__
+
 router = APIRouter()
 
 
 @router.get("/health")
 async def health_check() -> dict[str, str]:
     """서버 상태 확인 엔드포인트."""
-    return {"status": "ok", "version": "1.0.0", "app": "chitchat"}
+    return {"status": "ok", "version": __version__, "app": "chitchat"}

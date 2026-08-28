@@ -1022,3 +1022,36 @@ select.input { cursor: pointer; }
   background: var(--danger);
   color: #fff;
 }
+
+@media (max-width: 1023px) {
+  .chat-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 132px minmax(0, 1fr);
+    height: 100%;
+    border-radius: var(--border-radius);
+  }
+
+  .chat-sidebar {
+    min-height: 0;
+    border-right: none;
+    border-bottom: var(--border-width) solid var(--border);
+  }
+
+  .chat-main {
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .dynamic-state-panel {
+    display: none;
+  }
+
+  .chat-messages,
+  .chat-input-area {
+    padding: var(--space-sm);
+  }
+
+  .message {
+    max-width: 92%;
+  }
+}

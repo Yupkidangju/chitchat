@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -68,8 +69,8 @@ class GeminiProvider:
         start = time.monotonic()
         try:
             client = self._create_client(api_key)
-            # 모델 목록을 1개만 가져와서 연결을 확인한다
-            models = list(client.models.list())
+            async with asyncio.timeout(profile.timeout_seconds):
+                models = await asyncio.to_thread(lambda: list(client.models.list()))
             latency = int((time.monotonic() - start) * 1000)
             return ProviderHealth(
                 ok=True,
@@ -99,7 +100,8 @@ class GeminiProvider:
 
         try:
             client = self._create_client(api_key)
-            raw_models = list(client.models.list())
+            async with asyncio.timeout(profile.timeout_seconds):
+                raw_models = await asyncio.to_thread(lambda: list(client.models.list()))
 
             capabilities: list[ModelCapability] = []
             for model in raw_models:
@@ -132,7 +134,10 @@ class GeminiProvider:
 
         try:
             client = self._create_client(api_key)
-            model = client.models.get(model=f"models/{model_id}")
+            async with asyncio.timeout(profile.timeout_seconds):
+                model = await asyncio.to_thread(
+                    client.models.get, model=f"models/{model_id}",
+                )
             raw_dict = _model_to_dict(model)
             return map_gemini_model(raw_dict)
         except Exception as e:
@@ -186,34 +191,45 @@ class GeminiProvider:
             )
 
             # 스트리밍 응답 생성
-            response_stream = client.models.generate_content_stream(
+            response_stream = await asyncio.to_thread(
+                client.models.generate_content_stream,
                 model=request.model_id,
                 contents=contents,
                 config=gen_config,
             )
+            iterator = iter(response_stream)
 
-            for chunk in response_stream:
-                text = ""
-                if chunk.text:
-                    text = chunk.text
+            def next_chunk() -> tuple[bool, Any | None]:
+                try:
+                    return True, next(iterator)
+                except StopIteration:
+                    return False, None
 
-                finish_reason = None
-                if chunk.candidates and chunk.candidates[0].finish_reason:
-                    finish_reason = str(chunk.candidates[0].finish_reason)
-
-                usage = None
-                if chunk.usage_metadata:
-                    usage = {
-                        "prompt_tokens": chunk.usage_metadata.prompt_token_count,
-                        "completion_tokens": chunk.usage_metadata.candidates_token_count,
-                        "total_tokens": chunk.usage_metadata.total_token_count,
-                    }
-
-                yield ChatStreamChunk(
-                    delta=text,
-                    finish_reason=finish_reason,
-                    usage=usage,
-                )
+            try:
+                while True:
+                    has_chunk, chunk = await asyncio.to_thread(next_chunk)
+                    if not has_chunk or chunk is None:
+                        break
+                    text = chunk.text or ""
+                    finish_reason = None
+                    if chunk.candidates and chunk.candidates[0].finish_reason:
+                        finish_reason = str(chunk.candidates[0].finish_reason)
+                    usage = None
+                    if chunk.usage_metadata:
+                        usage = {
+                            "prompt_tokens": chunk.usage_metadata.prompt_token_count,
+                            "completion_tokens": chunk.usage_metadata.candidates_token_count,
+                            "total_tokens": chunk.usage_metadata.total_token_count,
+                        }
+                    yield ChatStreamChunk(
+                        delta=text,
+                        finish_reason=finish_reason,
+                        usage=usage,
+                    )
+            finally:
+                close = getattr(response_stream, "close", None)
+                if close is not None:
+                    await asyncio.to_thread(close)
 
         except Exception as e:
             raise ProviderStreamError(

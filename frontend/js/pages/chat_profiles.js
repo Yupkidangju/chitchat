@@ -176,7 +176,15 @@ async function showChatProfileForm() {
       ai_persona_ids: getChecked('cp-personas'),
       lorebook_ids: getChecked('cp-lorebooks'),
       worldbook_ids: getChecked('cp-worldbooks'),
-      prompt_order_json: '[]',
+      prompt_order_json: JSON.stringify([
+        { kind: 'system_base', enabled: true, order_index: 0 },
+        { kind: 'ai_persona', enabled: true, order_index: 10 },
+        { kind: 'worldbook', enabled: true, order_index: 20 },
+        { kind: 'lorebook', enabled: true, order_index: 30 },
+        { kind: 'user_persona', enabled: true, order_index: 40 },
+        { kind: 'chat_history', enabled: true, order_index: 50 },
+        { kind: 'current_input', enabled: true, order_index: 60 },
+      ]),
       system_base: document.getElementById('cp-system-base').value,
     };
 
@@ -200,5 +208,4 @@ async function deleteChatProfile(id) {
     showToast(`삭제 실패: ${err.message}`, 'error', 5000);
   }
 }
-
 

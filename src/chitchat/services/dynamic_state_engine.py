@@ -30,6 +30,15 @@ from chitchat.domain.vibesmith_persona import RelationshipState
 
 logger = logging.getLogger(__name__)
 
+_MAX_COMPRESSED_STATE_BYTES = 1 * 1024 * 1024
+_MAX_DECOMPRESSED_STATE_BYTES = 4 * 1024 * 1024
+_MAX_LIVE_MEMORIES = 32
+_MAX_LIVE_EVENTS = 16
+
+
+class StateBlobError(ValueError):
+    """압축 state blob이 손상되었거나 bounded decode 정책을 위반했다."""
+
 # ZSTD 압축 레벨 (1~22, 기본 3 — 속도와 압축률 균형)
 _ZSTD_COMPRESSION_LEVEL = 3
 
@@ -171,8 +180,13 @@ class DynamicStateEngine:
 
     def compress_state(self, state: DynamicCharacterState) -> bytes:
         """동적 상태를 ZSTD 압축 JSON blob으로 직렬화한다."""
+        self.bound_live_state(state)
         json_bytes = state.model_dump_json().encode("utf-8")
+        if len(json_bytes) > _MAX_DECOMPRESSED_STATE_BYTES:
+            raise StateBlobError("동적 상태 해제 크기가 상한을 초과합니다.")
         compressed = self._compressor.compress(json_bytes)
+        if len(compressed) > _MAX_COMPRESSED_STATE_BYTES:
+            raise StateBlobError("동적 상태 압축 크기가 상한을 초과합니다.")
         ratio = len(json_bytes) / max(len(compressed), 1)
         logger.debug(
             "상태 압축: %d bytes → %d bytes (%.1fx)",
@@ -182,9 +196,27 @@ class DynamicStateEngine:
 
     def decompress_state(self, blob: bytes) -> DynamicCharacterState:
         """ZSTD 압축 JSON blob에서 동적 상태를 복원한다."""
-        json_bytes = self._decompressor.decompress(blob)
-        data = json.loads(json_bytes.decode("utf-8"))
-        return DynamicCharacterState.model_validate(data)
+        if len(blob) > _MAX_COMPRESSED_STATE_BYTES:
+            raise StateBlobError("동적 상태 압축 크기가 상한을 초과합니다.")
+        try:
+            json_bytes = self._decompressor.decompress(
+                blob, max_output_size=_MAX_DECOMPRESSED_STATE_BYTES,
+            )
+            if len(json_bytes) >= _MAX_DECOMPRESSED_STATE_BYTES:
+                raise StateBlobError("동적 상태 해제 크기가 상한을 초과합니다.")
+            data = json.loads(json_bytes.decode("utf-8"))
+            state = DynamicCharacterState.model_validate(data)
+        except StateBlobError:
+            raise
+        except Exception as exc:
+            raise StateBlobError("동적 상태 blob이 손상되었거나 지원하지 않는 schema입니다.") from exc
+        self.bound_live_state(state)
+        return state
+
+    def bound_live_state(self, state: DynamicCharacterState) -> None:
+        """live prompt와 write cost가 턴 수에 따라 증가하지 않도록 상한을 적용한다."""
+        state.memories = state.memories[-_MAX_LIVE_MEMORIES:]
+        state.events = state.events[-_MAX_LIVE_EVENTS:]
 
     def build_dynamic_prompt_block(
         self,
@@ -404,4 +436,3 @@ class DynamicStateEngine:
             len(memories),
             new_emotion or "(변화 없음)",
         )
-

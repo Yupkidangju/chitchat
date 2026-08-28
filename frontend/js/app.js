@@ -72,6 +72,8 @@ async function init() {
   try {
     const res = await fetch('/api/health');
     const data = await res.json();
+    const versionEl = document.querySelector('.app-version');
+    if (versionEl && data.version) versionEl.textContent = `v${data.version}`;
     console.log('chitchat 서버 연결 성공:', data);
   } catch (err) {
     console.error('서버 연결 실패:', err);
