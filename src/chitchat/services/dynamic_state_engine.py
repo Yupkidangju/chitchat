@@ -194,7 +194,13 @@ class DynamicStateEngine:
         )
         return compressed
 
-    def decompress_state(self, blob: bytes) -> DynamicCharacterState:
+    def decompress_state(
+        self,
+        blob: bytes,
+        *,
+        expected_character_id: str | None = None,
+        expected_session_id: str | None = None,
+    ) -> DynamicCharacterState:
         """ZSTD 압축 JSON blob에서 동적 상태를 복원한다."""
         if len(blob) > _MAX_COMPRESSED_STATE_BYTES:
             raise StateBlobError("동적 상태 압축 크기가 상한을 초과합니다.")
@@ -206,6 +212,10 @@ class DynamicStateEngine:
                 raise StateBlobError("동적 상태 해제 크기가 상한을 초과합니다.")
             data = json.loads(json_bytes.decode("utf-8"))
             state = DynamicCharacterState.model_validate(data)
+            if expected_character_id is not None and state.character_id != expected_character_id:
+                raise StateBlobError("DynamicState blob의 character identity가 row와 일치하지 않습니다.")
+            if expected_session_id is not None and state.session_id != expected_session_id:
+                raise StateBlobError("DynamicState blob의 session identity가 row와 일치하지 않습니다.")
         except StateBlobError:
             raise
         except Exception as exc:

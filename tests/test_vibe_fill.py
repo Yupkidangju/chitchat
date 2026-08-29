@@ -37,6 +37,7 @@ from chitchat.domain.vibe_fill import (
 
 # 유효한 9섹션 JSON 응답
 _VALID_VIBESMITH = json.dumps({
+    "schema_version": "1.0",
     "generation_summary": {
         "input_vibe": "고서관 관리자",
         "interpretation": "건조한 성격의 고서관 관리자",
@@ -110,6 +111,15 @@ class TestParseVibeResponse:
         assert result.success is False
         assert "필수 섹션 누락" in result.error
 
+    def test_두_섹션만_있는_sparse_persona는_실패(self) -> None:
+        sparse = json.dumps({
+            "generation_summary": {"realism_level": "grounded"},
+            "fixed_canon": {"identity": {"name": "미라"}},
+        })
+        result = parse_vibe_response(sparse)
+        assert result.success is False
+        assert "필수 섹션 누락" in result.error or "schema_version" in result.error
+
     def test_이름_누락_시_실패(self) -> None:
         no_name = json.dumps({
             "generation_summary": {},
@@ -170,8 +180,8 @@ class TestBuildLorePrompt:
 
 class TestParseLoreResponse:
     _VALID = json.dumps([
-        {"title": "금빛 오라클럼", "activation_keys": ["오라클럼"], "content": "구체.", "priority": 300},
-        {"title": "지하 서고", "activation_keys": ["지하"], "content": "서고.", "priority": 250},
+        {"title": "금빛 오라클럼", "activation_keys": ["오라클럼", "유물"], "content": "구체.", "priority": 300},
+        {"title": "지하 서고", "activation_keys": ["지하", "서고"], "content": "서고.", "priority": 250},
     ], ensure_ascii=False)
 
     def test_순수_JSON_배열_파싱(self) -> None:
@@ -179,11 +189,10 @@ class TestParseLoreResponse:
         assert result.success is True
         assert len(result.entries) == 2
 
-    def test_단일_객체_배열_변환(self) -> None:
-        single = json.dumps({"title": "깃펜", "activation_keys": ["깃펜"], "content": "설명.", "priority": 200})
+    def test_단일_객체는_실패(self) -> None:
+        single = json.dumps({"title": "깃펜", "activation_keys": ["깃펜", "문구"], "content": "설명.", "priority": 200})
         result = parse_lore_response(single)
-        assert result.success is True
-        assert len(result.entries) == 1
+        assert result.success is False
 
     def test_빈_배열_실패(self) -> None:
         result = parse_lore_response("[]")
@@ -192,6 +201,22 @@ class TestParseLoreResponse:
     def test_잘못된_JSON_실패(self) -> None:
         result = parse_lore_response("not json")
         assert result.success is False
+
+    def test_11개_엔트리와_부분_invalid는_전체_실패(self) -> None:
+        too_many = [
+            {"title": f"T{i}", "activation_keys": [f"k{i}", f"x{i}"], "content": "c", "priority": 100}
+            for i in range(11)
+        ]
+        assert parse_lore_response(json.dumps(too_many)).success is False
+        partial = too_many[:1] + [{"title": "", "activation_keys": [], "content": "", "priority": 100}]
+        assert parse_lore_response(json.dumps(partial)).success is False
+
+    def test_중복_제목과_키는_실패(self) -> None:
+        duplicate = [
+            {"title": "Same", "activation_keys": ["key", "other"], "content": "one", "priority": 100},
+            {"title": " same ", "activation_keys": ["KEY", "next"], "content": "two", "priority": 100},
+        ]
+        assert parse_lore_response(json.dumps(duplicate)).success is False
 
 
 class TestLoreFillResult:
@@ -253,6 +278,17 @@ class TestParseWorldResponse:
     def test_빈_배열_실패(self) -> None:
         result = parse_world_response("[]")
         assert result.success is False
+
+    def test_requested_category_불일치와_부분_invalid는_전체_실패(self) -> None:
+        wrong = json.dumps([
+            {"title": "[지리] 대륙", "category": "geography", "content": "내용", "priority": 300},
+        ])
+        assert parse_world_response(wrong, allowed_categories={"history"}).success is False
+        partial = json.dumps([
+            {"title": "[역사] 전쟁", "category": "history", "content": "내용", "priority": 400},
+            {"title": "", "category": "history", "content": "", "priority": 400},
+        ])
+        assert parse_world_response(partial, allowed_categories={"history"}).success is False
 
 
 class TestWorldFillResult:

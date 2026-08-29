@@ -14,9 +14,11 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from chitchat.api.dependencies import get_profile_service, get_vibe_fill_service
 from chitchat.services.profile_service import ProfileService
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from chitchat.domain.provider_contracts import ModelGenerationSettings
 from chitchat.domain.prompt_order import normalize_prompt_order
+from chitchat.domain.vibe_fill import parse_lore_response, parse_world_response
+from chitchat.services.vibe_fill_service import VibeReferenceValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +69,11 @@ class ChatProfileCreateRequest(BaseModel):
     """ChatProfile 생성/수정 요청."""
     name: str = Field(min_length=1, max_length=80)
     model_profile_id: str
-    ai_persona_ids: list[str] = Field(default_factory=list)
-    lorebook_ids: list[str] = Field(default_factory=list)
-    worldbook_ids: list[str] = Field(default_factory=list)
+    ai_persona_ids: list[str] = Field(default_factory=list, min_length=1, max_length=5)
+    lorebook_ids: list[str] = Field(default_factory=list, max_length=5)
+    worldbook_ids: list[str] = Field(default_factory=list, max_length=5)
     prompt_order_json: str = Field(default="[]")
-    system_base: str = Field(default="")
+    system_base: str = Field(default="", max_length=16_384)
 
     @field_validator("prompt_order_json")
     @classmethod
@@ -101,7 +103,7 @@ class ChatProfileResponse(BaseModel):
 class BookCreateRequest(BaseModel):
     """Lorebook/Worldbook 생성 요청."""
     name: str = Field(min_length=1, max_length=80)
-    description: str = Field(default="")
+    description: str = Field(default="", max_length=4_000)
 
 
 class BookResponse(BaseModel):
@@ -115,10 +117,18 @@ class BookResponse(BaseModel):
 class LoreEntryCreateRequest(BaseModel):
     """LoreEntry 생성 요청."""
     title: str = Field(min_length=1, max_length=120)
-    activation_keys: list[str] = Field(default_factory=list)
-    content: str = Field(default="")
+    activation_keys: list[str] = Field(default_factory=list, min_length=1, max_length=16)
+    content: str = Field(default="", max_length=16_384)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_bytes(self) -> "LoreEntryCreateRequest":
+        if len(self.content.encode("utf-8")) > 16 * 1024:
+            raise ValueError("content는 UTF-8 16 KiB를 초과할 수 없습니다.")
+        if any(not key.strip() or len(key) > 80 for key in self.activation_keys):
+            raise ValueError("activation key는 공백이 아닌 80자 이하여야 합니다.")
+        return self
 
 
 class LoreEntryResponse(BaseModel):
@@ -136,9 +146,15 @@ class LoreEntryResponse(BaseModel):
 class WorldEntryCreateRequest(BaseModel):
     """WorldEntry 생성 요청."""
     title: str = Field(min_length=1, max_length=120)
-    content: str = Field(default="")
+    content: str = Field(default="", max_length=16_384)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_bytes(self) -> "WorldEntryCreateRequest":
+        if len(self.content.encode("utf-8")) > 16 * 1024:
+            raise ValueError("content는 UTF-8 16 KiB를 초과할 수 없습니다.")
+        return self
 
 
 class WorldEntryResponse(BaseModel):
@@ -146,6 +162,7 @@ class WorldEntryResponse(BaseModel):
     id: str
     worldbook_id: str
     title: str
+    category: str = ""
     content: str
     priority: int
     enabled: bool
@@ -157,9 +174,18 @@ class WorldEntryResponse(BaseModel):
 class UserPersonaCreateRequest(BaseModel):
     """UserPersona 생성/수정 요청."""
     name: str = Field(min_length=1, max_length=80)
-    description: str = Field(default="")
-    speaking_style: str = Field(default="")
-    boundaries: str = Field(default="")
+    description: str = Field(default="", max_length=4_000)
+    speaking_style: str = Field(default="", max_length=2_000)
+    boundaries: str = Field(default="", max_length=4_000)
+
+    @model_validator(mode="after")
+    def validate_bytes(self) -> "UserPersonaCreateRequest":
+        total = sum(len(value.encode("utf-8")) for value in (
+            self.name, self.description, self.speaking_style, self.boundaries,
+        ))
+        if total > 16 * 1024:
+            raise ValueError("UserPersona payload는 UTF-8 16 KiB를 초과할 수 없습니다.")
+        return self
 
 
 class UserPersonaResponse(BaseModel):
@@ -197,6 +223,25 @@ async def create_user_persona(
     row = svc.save_user_persona(
         name=body.name, description=body.description,
         speaking_style=body.speaking_style, boundaries=body.boundaries,
+    )
+    return UserPersonaResponse(
+        id=row.id, name=row.name, description=row.description,
+        speaking_style=row.speaking_style, boundaries=row.boundaries,
+        enabled=bool(row.enabled),
+    )
+
+
+@router.put("/user-personas/{persona_id}")
+async def update_user_persona(
+    persona_id: str, body: UserPersonaCreateRequest,
+    svc: ProfileService = Depends(get_profile_service),
+) -> UserPersonaResponse:
+    if svc.get_user_persona(persona_id) is None:
+        raise HTTPException(status_code=404, detail="UserPersona를 찾을 수 없습니다")
+    row = svc.save_user_persona(
+        name=body.name, description=body.description,
+        speaking_style=body.speaking_style, boundaries=body.boundaries,
+        existing_id=persona_id,
     )
     return UserPersonaResponse(
         id=row.id, name=row.name, description=row.description,
@@ -550,7 +595,7 @@ async def list_world_entries(worldbook_id: str,
     return [
         WorldEntryResponse(
             id=r.id, worldbook_id=r.worldbook_id, title=r.title,
-            content=r.content, priority=r.priority,
+            category=r.category, content=r.content, priority=r.priority,
             enabled=bool(r.enabled),
         )
         for r in rows
@@ -572,7 +617,7 @@ async def create_world_entry(
     )
     return WorldEntryResponse(
         id=row.id, worldbook_id=row.worldbook_id, title=row.title,
-        content=row.content, priority=row.priority,
+        category=row.category, content=row.content, priority=row.priority,
         enabled=bool(row.enabled),
     )
 
@@ -601,7 +646,7 @@ async def get_world_entry(entry_id: str,
         raise HTTPException(status_code=404, detail="WorldEntry를 찾을 수 없습니다")
     return WorldEntryResponse(
         id=row.id, worldbook_id=row.worldbook_id, title=row.title,
-        content=row.content, priority=row.priority,
+        category=row.category, content=row.content, priority=row.priority,
         enabled=bool(row.enabled),
     )
 
@@ -657,13 +702,14 @@ async def update_world_entry(
         worldbook_id=existing.worldbook_id,
         title=body.title,
         content=body.content,
+        category=existing.category,
         priority=body.priority,
         enabled=body.enabled,
         existing_id=entry_id,
     )
     return WorldEntryResponse(
         id=row.id, worldbook_id=row.worldbook_id, title=row.title,
-        content=row.content, priority=row.priority,
+        category=row.category, content=row.content, priority=row.priority,
         enabled=bool(row.enabled),
     )
 
@@ -674,19 +720,53 @@ async def update_world_entry(
 class LoreVibeFillRequest(BaseModel):
     """[v1.1.0] 로어북 Vibe Fill 요청 — 캐릭터 참조 + 바이브로 엔트리 AI 생성."""
     vibe_text: str = Field(min_length=2, max_length=2000)
-    persona_ids: list[str] = Field(default_factory=list)
+    persona_ids: list[str] = Field(default_factory=list, max_length=5)
     provider_profile_id: str
     model_id: str
+    output_language: str | None = Field(default=None, pattern="^(ko|en)$")
 
 
 class WorldVibeFillRequest(BaseModel):
     """[v1.1.0] 월드북 Vibe Fill 요청 — 캐릭터/로어북 참조 + 바이브로 엔트리 AI 생성."""
     vibe_text: str = Field(min_length=2, max_length=2000)
-    persona_ids: list[str] = Field(default_factory=list)
-    lorebook_ids: list[str] = Field(default_factory=list)
-    category_keys: list[str] = Field(default_factory=list)
+    persona_ids: list[str] = Field(default_factory=list, max_length=5)
+    lorebook_ids: list[str] = Field(default_factory=list, max_length=5)
+    category_keys: list[str] = Field(default_factory=list, max_length=10)
     provider_profile_id: str
     model_id: str
+    output_language: str | None = Field(default=None, pattern="^(ko|en)$")
+
+
+class VibeDraftResponse(BaseModel):
+    status: str
+    entries: list[dict[str, Any]]
+    error: str | None = None
+
+
+class LoreBatchSaveRequest(BaseModel):
+    request_id: str = Field(min_length=8, max_length=80)
+    entries: list[dict[str, Any]] = Field(min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def validate_entries(self) -> "LoreBatchSaveRequest":
+        parsed = parse_lore_response(json.dumps(self.entries, ensure_ascii=False))
+        if not parsed.success:
+            raise ValueError(parsed.error)
+        self.entries = parsed.entries
+        return self
+
+
+class WorldBatchSaveRequest(BaseModel):
+    request_id: str = Field(min_length=8, max_length=80)
+    entries: list[dict[str, Any]] = Field(min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def validate_entries(self) -> "WorldBatchSaveRequest":
+        parsed = parse_world_response(json.dumps(self.entries, ensure_ascii=False))
+        if not parsed.success:
+            raise ValueError(parsed.error)
+        self.entries = parsed.entries
+        return self
 
 
 @router.post("/lorebooks/{lorebook_id}/vibe-fill")
@@ -694,14 +774,8 @@ async def lore_vibe_fill(
     lorebook_id: str, body: LoreVibeFillRequest,
     svc: ProfileService = Depends(get_profile_service),
     vibe_svc: Any = Depends(get_vibe_fill_service),
-) -> list[LoreEntryResponse]:
-    """[v1.1.0] AI가 캐릭터를 참조하여 로어 엔트리를 자동 생성한다.
-
-    1. 선택된 캐릭터(persona_ids)의 시트를 컨텍스트로 주입
-    2. VibeFillService.generate_lore_entries() 호출
-    3. 생성된 엔트리를 DB에 자동 저장
-    4. 저장된 엔트리 목록을 응답으로 반환
-    """
+) -> VibeDraftResponse:
+    """AI가 생성한 strict Lore draft를 저장 없이 반환한다."""
 
     # 대상 로어북 존재 확인
     lb = svc.get_lorebook(lorebook_id)
@@ -709,39 +783,38 @@ async def lore_vibe_fill(
         raise HTTPException(status_code=404, detail="Lorebook을 찾을 수 없습니다")
 
     # AI 생성
-    result = await vibe_svc.generate_lore_entries(
-        vibe_text=body.vibe_text,
-        lorebook_id=lorebook_id,
-        provider_profile_id=body.provider_profile_id,
-        model_id=body.model_id,
-        persona_ids=body.persona_ids or None,
-    )
+    try:
+        result = await vibe_svc.generate_lore_entries(
+            vibe_text=body.vibe_text,
+            lorebook_id=lorebook_id,
+            provider_profile_id=body.provider_profile_id,
+            model_id=body.model_id,
+            persona_ids=body.persona_ids or None,
+            output_language=body.output_language,
+        )
+    except VibeReferenceValidationError as exc:
+        logger.info("Lore Vibe 참조 검증 실패: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=422, detail="선택한 참조가 유효하지 않습니다.",
+        ) from exc
 
     if not result.success:
         raise HTTPException(status_code=422, detail=f"로어 엔트리 생성 실패: {result.error}")
 
-    # 생성된 엔트리를 DB에 저장
-    saved_entries: list[LoreEntryResponse] = []
-    for entry_data in result.entries:
-        row = svc.save_lore_entry(
-            lorebook_id=lorebook_id,
-            title=entry_data["title"],
-            activation_keys=entry_data["activation_keys"],
-            content=entry_data["content"],
-            priority=entry_data.get("priority", 100),
-        )
-        saved_entries.append(LoreEntryResponse(
-            id=row.id, lorebook_id=row.lorebook_id, title=row.title,
-            activation_keys=json.loads(row.activation_keys_json),
-            content=row.content, priority=row.priority,
-            enabled=bool(row.enabled),
-        ))
+    return VibeDraftResponse(status="complete", entries=result.entries)
 
-    logger.info(
-        "Lore Vibe Fill 완료: lorebook=%s, %d개 엔트리 생성",
-        lorebook_id, len(saved_entries),
-    )
-    return saved_entries
+
+@router.post("/lorebooks/{lorebook_id}/vibe-fill/approve")
+async def approve_lore_vibe_fill(
+    lorebook_id: str, body: LoreBatchSaveRequest,
+    svc: ProfileService = Depends(get_profile_service),
+) -> list[LoreEntryResponse]:
+    rows = svc.save_lore_entries_batch(lorebook_id, body.entries, body.request_id)
+    return [LoreEntryResponse(
+        id=row.id, lorebook_id=row.lorebook_id, title=row.title,
+        activation_keys=json.loads(row.activation_keys_json), content=row.content,
+        priority=row.priority, enabled=bool(row.enabled),
+    ) for row in rows]
 
 
 @router.post("/worldbooks/{worldbook_id}/vibe-fill")
@@ -749,14 +822,8 @@ async def world_vibe_fill(
     worldbook_id: str, body: WorldVibeFillRequest,
     svc: ProfileService = Depends(get_profile_service),
     vibe_svc: Any = Depends(get_vibe_fill_service),
-) -> list[WorldEntryResponse]:
-    """[v1.1.0] AI가 캐릭터/로어북을 참조하여 월드 엔트리를 자동 생성한다.
-
-    1. 선택된 캐릭터(persona_ids)와 로어북(lorebook_ids)을 컨텍스트로 주입
-    2. 카테고리를 청크로 나눠 VibeFillService.generate_world_entries() 호출
-    3. 생성된 엔트리를 DB에 자동 저장
-    4. 저장된 엔트리 목록을 응답으로 반환
-    """
+) -> VibeDraftResponse:
+    """AI가 생성한 complete strict World draft를 저장 없이 반환한다."""
 
     # 대상 월드북 존재 확인
     wb = svc.get_worldbook(worldbook_id)
@@ -768,36 +835,37 @@ async def world_vibe_fill(
     category_keys = body.category_keys or [c.key for c in WORLD_CATEGORIES]
 
     # AI 생성
-    result = await vibe_svc.generate_world_entries(
-        vibe_text=body.vibe_text,
-        worldbook_id=worldbook_id,
-        provider_profile_id=body.provider_profile_id,
-        model_id=body.model_id,
-        category_keys=category_keys,
-        persona_ids=body.persona_ids or None,
-        lorebook_ids=body.lorebook_ids or None,
-    )
+    try:
+        result = await vibe_svc.generate_world_entries(
+            vibe_text=body.vibe_text,
+            worldbook_id=worldbook_id,
+            provider_profile_id=body.provider_profile_id,
+            model_id=body.model_id,
+            category_keys=category_keys,
+            persona_ids=body.persona_ids or None,
+            lorebook_ids=body.lorebook_ids or None,
+            output_language=body.output_language,
+        )
+    except VibeReferenceValidationError as exc:
+        logger.info("World Vibe 참조 검증 실패: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=422, detail="선택한 참조가 유효하지 않습니다.",
+        ) from exc
 
     if not result.success:
         raise HTTPException(status_code=422, detail=f"월드 엔트리 생성 실패: {result.error}")
 
-    # 생성된 엔트리를 DB에 저장
-    saved_entries: list[WorldEntryResponse] = []
-    for entry_data in result.entries:
-        row = svc.save_world_entry(
-            worldbook_id=worldbook_id,
-            title=entry_data["title"],
-            content=entry_data["content"],
-            priority=entry_data.get("priority", 100),
-        )
-        saved_entries.append(WorldEntryResponse(
-            id=row.id, worldbook_id=row.worldbook_id, title=row.title,
-            content=row.content, priority=row.priority,
-            enabled=bool(row.enabled),
-        ))
+    return VibeDraftResponse(status="complete", entries=result.entries)
 
-    logger.info(
-        "World Vibe Fill 완료: worldbook=%s, %d개 엔트리 생성",
-        worldbook_id, len(saved_entries),
-    )
-    return saved_entries
+
+@router.post("/worldbooks/{worldbook_id}/vibe-fill/approve")
+async def approve_world_vibe_fill(
+    worldbook_id: str, body: WorldBatchSaveRequest,
+    svc: ProfileService = Depends(get_profile_service),
+) -> list[WorldEntryResponse]:
+    rows = svc.save_world_entries_batch(worldbook_id, body.entries, body.request_id)
+    return [WorldEntryResponse(
+        id=row.id, worldbook_id=row.worldbook_id, title=row.title,
+        category=row.category, content=row.content, priority=row.priority,
+        enabled=bool(row.enabled),
+    ) for row in rows]

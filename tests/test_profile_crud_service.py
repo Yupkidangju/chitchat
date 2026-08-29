@@ -4,12 +4,38 @@
 # [v1.0.0] 참조 무결성 검증 테스트 추가
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from chitchat.db.models import Base
+from chitchat.db.models import (
+    AIPersonaRow, Base, ModelCacheRow, ModelProfileRow, ProviderProfileRow,
+)
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.services.profile_service import ProfileService
+
+
+def _seed_profile_dependencies(repos: RepositoryRegistry) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    repos.providers.upsert(ProviderProfileRow(
+        id="prov_1", name="Provider", provider_kind="gemini", enabled=1,
+    ))
+    repos.model_cache.upsert(ModelCacheRow(
+        id="mc_1", provider_profile_id="prov_1", model_id="gemini-2.5-flash",
+        display_name="Gemini", context_window_tokens=8192, max_output_tokens=4096,
+        supported_parameters_json=json.dumps(["temperature", "max_output_tokens"]),
+        supports_streaming=1, supports_system_prompt=1, supports_json_mode=0,
+        raw_json="{}", fetched_at=now,
+    ))
+    repos.model_profiles.upsert(ModelProfileRow(
+        id="mp_1", name="Seed Model", provider_profile_id="prov_1",
+        model_id="gemini-2.5-flash", settings_json="{}",
+    ))
+    repos.ai_personas.upsert(AIPersonaRow(
+        id="ai_1", name="Seed AI", role_name="R", personality="P",
+        speaking_style="S", source_persona_json="{}", enabled=1,
+    ))
 
 
 def _make_service() -> ProfileService:
@@ -18,6 +44,7 @@ def _make_service() -> ProfileService:
     Base.metadata.create_all(engine)
     sf = sessionmaker(bind=engine)
     repos = RepositoryRegistry(sf)
+    _seed_profile_dependencies(repos)
     return ProfileService(repos)
 
 
@@ -107,7 +134,7 @@ class TestChatProfileCrud:
     def test_create_and_get(self) -> None:
         svc = _make_service()
         cp = svc.save_chat_profile(name="기본프로필", model_profile_id="mp_1",
-            ai_persona_ids=["ai_1"], lorebook_ids=["lb_1"], worldbook_ids=[],
+            ai_persona_ids=["ai_1"], lorebook_ids=[], worldbook_ids=[],
             prompt_order_json='[]', system_base="시스템 메시지")
         assert cp.name == "기본프로필"
         loaded = svc.get_chat_profile(cp.id)
@@ -116,7 +143,7 @@ class TestChatProfileCrud:
     def test_delete(self) -> None:
         svc = _make_service()
         cp = svc.save_chat_profile(name="X", model_profile_id="mp_1",
-            ai_persona_ids=[], lorebook_ids=[], worldbook_ids=[],
+            ai_persona_ids=["ai_1"], lorebook_ids=[], worldbook_ids=[],
             prompt_order_json='[]', system_base="")
         assert svc.delete_chat_profile(cp.id) is True
 
@@ -136,6 +163,7 @@ class TestReferentialIntegrity:
         Base.metadata.create_all(engine)
         sf = sessionmaker(bind=engine)
         repos = RepositoryRegistry(sf)
+        _seed_profile_dependencies(repos)
         return ProfileService(repos), repos
 
     def test_delete_ai_persona_blocked_by_chat_profile(self) -> None:
@@ -156,7 +184,7 @@ class TestReferentialIntegrity:
         lb = svc.save_lorebook(name="참조대상")
         svc.save_chat_profile(
             name="프로필B", model_profile_id="mp_1",
-            ai_persona_ids=[], lorebook_ids=[lb.id], worldbook_ids=[],
+            ai_persona_ids=["ai_1"], lorebook_ids=[lb.id], worldbook_ids=[],
             prompt_order_json='[]', system_base="",
         )
         with pytest.raises(ValueError, match="사용 중"):
@@ -168,7 +196,7 @@ class TestReferentialIntegrity:
         wb = svc.save_worldbook(name="참조월드")
         svc.save_chat_profile(
             name="프로필C", model_profile_id="mp_1",
-            ai_persona_ids=[], lorebook_ids=[], worldbook_ids=[wb.id],
+            ai_persona_ids=["ai_1"], lorebook_ids=[], worldbook_ids=[wb.id],
             prompt_order_json='[]', system_base="",
         )
         with pytest.raises(ValueError, match="사용 중"):
@@ -179,11 +207,11 @@ class TestReferentialIntegrity:
         svc, _ = self._make_full_service()
         mp = svc.save_model_profile(
             name="모델A", provider_profile_id="prov_1",
-            model_id="test-model", settings_json='{}',
+            model_id="gemini-2.5-flash", settings_json='{}',
         )
         svc.save_chat_profile(
             name="프로필D", model_profile_id=mp.id,
-            ai_persona_ids=[], lorebook_ids=[], worldbook_ids=[],
+            ai_persona_ids=["ai_1"], lorebook_ids=[], worldbook_ids=[],
             prompt_order_json='[]', system_base="",
         )
         with pytest.raises(ValueError, match="사용 중"):
@@ -195,7 +223,7 @@ class TestReferentialIntegrity:
         svc, repos = self._make_full_service()
         cp = svc.save_chat_profile(
             name="세션참조", model_profile_id="mp_1",
-            ai_persona_ids=[], lorebook_ids=[], worldbook_ids=[],
+            ai_persona_ids=["ai_1"], lorebook_ids=[], worldbook_ids=[],
             prompt_order_json='[]', system_base="",
         )
         # 세션 직접 생성
@@ -255,6 +283,13 @@ class TestProviderReferentialIntegrity:
             name="테스트Gemini", provider_kind="gemini",
             api_key=None, timeout_seconds=30,
         )
+        repos.model_cache.upsert(ModelCacheRow(
+            id="mc_provider_ref", provider_profile_id=prov.id, model_id="test-model",
+            display_name="Test", context_window_tokens=8192, max_output_tokens=2048,
+            supported_parameters_json=json.dumps(["max_output_tokens"]),
+            supports_streaming=1, supports_system_prompt=1, supports_json_mode=0,
+            raw_json="{}", fetched_at=datetime.now(timezone.utc).isoformat(),
+        ))
 
         # ModelProfile이 Provider를 참조
         prof_svc.save_model_profile(

@@ -337,6 +337,8 @@ SC-06 UI 숨김은 v2 로드맵으로 연기 (도메인 검증만 통과).
 
 ## 8. Phase 8: Vibe Fill 시스템 (v0.2.0)
 
+> **Historical snapshot — Superseded by spec §19.3/DD-35/DD-36.** 아래 14-field/61/223-test 수치와 permissive parser 동작은 당시 기록이며 현재 완료 기준이 아니다.
+
 ### 목표
 
 사용자의 짧은 바이브 문자열을 바탕으로 AI가 구체적인 롤플레이 데이터(캐릭터, 로어북, 세계관)를 자동 생성하는 기능을 구현하고 검증한다.
@@ -729,10 +731,10 @@ P13-12 수용/패키징/문서 감사
 - 크기: M
 - 선행: P13-05, P13-06, P13-07
 - 파일: `services/post_turn_processor.py`, `services/dynamic_state_engine.py`, `tests/test_post_turn_transaction.py`
-- 작업: 단일 analyzer 결과를 scene/dynamic 후보로 변환하고 분석 실패 시 기존 keyword fallback 결과를 명시적으로 생성한 뒤 UoW 호출
+- 작업: **Superseded historical plan.** 현재는 단일 analyzer 결과를 grounded scene/dynamic 후보로 변환하며 실패 시 state를 변경하지 않는다.
 - Acceptance:
   - [ ] applied/no_change/failed 세 경로 결정적
-  - [ ] 분석 실패 시 Scene update 0건, Dynamic update는 keyword fallback 결과만 허용
+  - [x] 분석 실패 시 Scene/Dynamic/Memory update 0건
   - [ ] 기존 DynamicState 분석 호출과 중복 LLM 호출 없음
 - Verification: TR-SC07/08 integration tests
 
@@ -740,7 +742,7 @@ P13-12 수용/패키징/문서 감사
 
 - [ ] 한 사용자 메시지 → 한 TurnResult
 - [ ] 상태 변경 턴만 revision 증가
-- [ ] 후처리 실패에도 assistant message 보존, Dynamic keyword fallback 호환성 유지
+- [x] 후처리 실패에도 assistant message 보존, Dynamic/Memory 불변
 - [ ] 전체 backend test 통과
 
 #### P13-09 — ChatService 및 Prompt 통합
@@ -839,4 +841,83 @@ P13-12 수용/패키징/문서 감사
 - [x] 2026-08-29 기준 report 10 독립 HOLD snapshot 반영
 - [x] 고정 report 번호 대신 더 높은 번호의 독립 read-only 보고서가 대체하는 authority 규칙 적용
 - [x] 5개 대상 문서 검색 및 scoped diff check
-- [ ] `docs/audit/audit_report_11.md` read-only 재감사에서 FIN-F019/XPF-F003 재판정
+- [x] `docs/audit/audit_report_11.md` read-only 재감사에서 FIN-F019/XPF-F003 PASS
+
+## 17. Multi-audit Turn 2 remediation
+
+> 상태: **coder verification 완료, 독립 판정 대기 HOLD**. 기준은 `docs/multi_audit/2/final_audit_report_2.md`, evidence는 `docs/remediation/turn2_remediation_evidence.md`다.
+
+- [x] FIN-F001~FIN-F020 contract/source/test mapping
+- [x] 294 tests, ruff, mypy, compileall, 전체 JS syntax
+- [x] PyInstaller 108.1 MB 및 packaged `e83b7c2d4f10`/health/FK
+- [x] Chrome 320/768/1024/1440, compact/wide AX와 overflow
+- [x] Turn 2 sealed sub-audit/manifest hash와 mode 보존
+- [x] `docs/multi_audit/3/` independent re-audit — HOLD, residual remediation으로 이관
+
+## 18. Independent Turn 3 residual remediation
+
+> 상태: **Historical coder verification, Turn 4 independent HOLD로 대체**.
+
+- [x] residual failure fixture 9건 RED→GREEN
+- [x] current environment full 303 tests
+- [x] fresh hash-locked venv ruff/mypy/303 tests/build
+- [x] compact Settings/dialog/quote attribute browser probe
+- [x] Turn 2/3 sealed artifacts 보존
+- [x] `docs/multi_audit/4/` independent re-audit — HOLD, FIN-F002/F005/F012~F014 및 Minor F001/F019 이관
+
+## 19. Independent Turn 4 residual remediation
+
+> 상태: **Historical coder verification, Turn 5 independent HOLD로 대체**. Turn 4 evidence는 provenance로 유지한다.
+
+- [x] dynamic map key/value/count limit±1 fixture
+- [x] typed operation/target/source/span flag evidence fixture
+- [x] missing reference stable 422 및 secret-free WebSocket error fixture
+- [x] dialog Cancel/Escape/Save/navigation focus lifecycle
+- [x] whole-frontend dynamic attribute interpolation 0건 및 stored payload Chrome probe
+- [x] fresh hash-locked ruff/mypy/323 tests/compile/JS/PyInstaller
+- [x] Turn 2~4 sealed artifacts 보존 및 manifest verify
+- [x] `docs/multi_audit/5/` independent re-audit — HOLD, FIN-F005/F012 이관
+
+## 20. Independent Turn 5 residual remediation
+
+> 상태: **Historical coder verification, Turn 6 independent HOLD로 대체**. Turn 5 evidence는 provenance로 유지한다.
+
+- [x] unrelated-existing-span fact/flag canon 및 revision 불변
+- [x] 모든 Scene operation과 scalar/list/key/value/evidence max bound
+- [x] text/character/code-owned flag alias causal binding
+- [x] router-owned AbortController와 persistent listener single ownership
+- [x] 10개 SPA page 1/2/10회 왕복 action/API 1회와 dialog visible/focus
+- [x] fresh locked ruff/mypy/361 tests/compile/JS/PyInstaller
+- [x] packaged health/migration/FK와 source freshness
+- [x] Turn 2~5 sealed artifacts manifest verify
+- [x] `docs/multi_audit/6/` independent re-audit — HOLD, FIN-F012 rapid-navigation residual 이관
+
+## 21. Independent Turn 6 rapid-navigation remediation
+
+> 상태: **Historical coder verification, Turn 7 independent HOLD로 대체**. Turn 6 evidence는 provenance로 유지한다.
+
+- [x] REST helper optional AbortSignal 전달
+- [x] router generation/AbortError boundary
+- [x] Chat/UserPersona/Settings 포함 10개 renderer primary await guard
+- [x] page별 500ms primary delay + 10ms away-navigation fixture
+- [x] destination nav/DOM 10/10, runtime/stale side effect 0
+- [x] normal 1/2/10 lifecycle matrix 유지
+- [x] fresh locked ruff/mypy/365 tests/compile/JS/PyInstaller
+- [x] packaged health/migration/FK/frontend parity/source freshness
+- [x] Turn 2~6 sealed artifacts manifest verify
+- [x] `docs/multi_audit/7/` independent re-audit — HOLD, FIN-F012 mutation AbortError Minor residual 이관
+
+## 22. Independent Turn 7 durable mutation remediation
+
+> 상태: **coder verification 완료, Turn 8 independent audit 대기 HOLD**. 계약은 spec §19.3.5/DD-40/designs §19.1, 증거는 `docs/remediation/turn7_remediation_evidence.md`다.
+
+- [x] UserPersona create/update/delete durable mutation policy
+- [x] Settings save/reset durable mutation policy
+- [x] delayed POST/PUT/DELETE 500ms + away-navigation 10ms fixture
+- [x] destination nav/DOM, Abort toast/runtime error 0
+- [x] client/server durable outcome API 재조회 일치
+- [x] primary rapid 10/10 및 normal 1/2/10 regression
+- [x] fresh locked ruff/mypy/368 tests/compile/JS/PyInstaller
+- [x] packaged health/migration/FK/frontend parity/source freshness
+- [x] Turn 2~7 sealed artifacts manifest verify
+- [ ] `docs/multi_audit/8/` independent re-audit

@@ -4,12 +4,13 @@
 // Provider 선택 → 캐시된 모델 목록 → ModelProfile CRUD를 처리한다.
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
+import { activateDialog, closeDialog } from '../dialog.js';
 
 /**
  * 모델 설정 페이지를 렌더링한다.
  * @param {HTMLElement} container - #page-container
  */
-export async function renderModels(container) {
+export async function renderModels(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
@@ -23,7 +24,8 @@ export async function renderModels(container) {
     <div id="model-form-modal" class="modal" style="display: none;"></div>
   `;
 
-  await loadModelProfiles();
+  await loadModelProfiles(signal);
+  if (signal?.aborted) return;
 
   document.getElementById('btn-add-model-profile').addEventListener('click', () => {
     showModelProfileForm();
@@ -39,20 +41,21 @@ export async function renderModels(container) {
       case 'deleteModelProfile': deleteModelProfile(actionId); break;
       case 'closeModal': {
         const mid = el.dataset.modalId;
-        if (mid) { const modal = document.getElementById(mid); if (modal) modal.style.display = 'none'; }
+        if (mid) { const modal = document.getElementById(mid); if (modal) closeDialog(modal); }
         break;
       }
     }
-  });
+  }, { signal });
 }
 
 /**
  * ModelProfile 목록을 API에서 가져와 렌더링한다.
  */
-async function loadModelProfiles() {
+async function loadModelProfiles(signal) {
   const listEl = document.getElementById('model-profile-list');
   try {
-    const profiles = await apiGet('/model-profiles');
+    const profiles = await apiGet('/model-profiles', { signal });
+    if (signal?.aborted) return;
     if (profiles.length === 0) {
       listEl.innerHTML = `
         <div style="text-align: center; padding: 2rem; color: var(--text-secondary);">
@@ -64,17 +67,24 @@ async function loadModelProfiles() {
     }
 
     listEl.innerHTML = profiles.map(p => `
-      <div class="profile-card" data-id="${p.id}">
+      <div class="profile-card">
         <div class="profile-info">
           <strong>${escapeHtml(p.name)}</strong>
           <span class="text-secondary" style="font-size: 0.8rem;">모델: ${escapeHtml(p.model_id)}</span>
         </div>
         <div class="profile-actions">
-          <button class="btn btn-sm btn-danger" data-action="deleteModelProfile" data-id="${p.id}">삭제</button>
+          <button class="btn btn-sm btn-danger" data-action="deleteModelProfile">삭제</button>
         </div>
       </div>
     `).join('');
+    listEl.querySelectorAll('.profile-card').forEach((card, index) => {
+      const id = profiles[index].id;
+      card.dataset.id = id;
+      const action = card.querySelector('[data-action]');
+      if (action) action.dataset.id = id;
+    });
   } catch (err) {
+    if (err.name === 'AbortError') return;
     showToast(`로드 실패: ${err.message}`, 'error', 5000);
     listEl.innerHTML = '<p class="session-empty">데이터를 불러올 수 없습니다</p>';
   }
@@ -93,10 +103,6 @@ async function showModelProfileForm() {
     providers = await apiGet('/providers');
   } catch { /* 빈 배열 유지 */ }
 
-  const providerOptions = providers.map(p =>
-    `<option value="${p.id}">${escapeHtml(p.name)} (${p.provider_kind})</option>`
-  ).join('');
-
   modal.innerHTML = `
     <div class="modal-content card">
       <h3 class="card-title">새 모델 프로필 추가</h3>
@@ -109,7 +115,6 @@ async function showModelProfileForm() {
           <label>공급자</label>
           <select id="mp-provider" class="input">
             <option value="">선택하세요</option>
-            ${providerOptions}
           </select>
         </div>
         <div class="form-group">
@@ -129,6 +134,14 @@ async function showModelProfileForm() {
       </form>
     </div>
   `;
+  const providerSelect = document.getElementById('mp-provider');
+  for (const provider of providers) {
+    const option = document.createElement('option');
+    option.value = provider.id;
+    option.textContent = `${provider.name} (${provider.provider_kind})`;
+    providerSelect.appendChild(option);
+  }
+  activateDialog(modal, { initialFocus: '#mp-name', label: 'Model profile 생성' });
 
   // 공급자 선택 시 모델 목록 로드
   document.getElementById('mp-provider').addEventListener('change', async (e) => {
@@ -170,7 +183,7 @@ async function showModelProfileForm() {
     }
     try {
       await apiPost('/model-profiles', body);
-      modal.style.display = 'none';
+      closeDialog(modal);
       await loadModelProfiles();
     } catch (err) {
       showToast(`오류: ${err.message}`, 'error', 5000);
@@ -188,4 +201,3 @@ async function deleteModelProfile(id) {
     showToast(`삭제 실패: ${err.message}`, 'error', 5000);
   }
 }
-

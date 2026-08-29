@@ -6,11 +6,14 @@
 // 전역 변수를 사용하지 않고 store.js를 통해 상태를 관리한다.
 
 import { apiGet } from './api.js';
+import { closeActiveDialog } from './dialog.js';
+import { disconnectWebSocket } from './pages/chat_composer.js';
 import { setState } from './store.js';
 import { renderChat } from './pages/chat.js';
 import { renderProviders } from './pages/providers.js';
 import { renderModels } from './pages/models.js';
 import { renderPersonas } from './pages/personas.js';
+import { renderUserPersonas } from './pages/user_personas.js';
 import { renderLorebooks } from './pages/lorebooks.js';
 import { renderWorldbooks } from './pages/worldbooks.js';
 import { renderChatProfiles } from './pages/chat_profiles.js';
@@ -19,12 +22,20 @@ import { renderSettings, applyFontSize, applyTheme } from './pages/settings.js';
 
 const pageContainer = document.getElementById('page-container');
 const navItems = document.querySelectorAll('.nav-item');
+let pageAbortController = null;
+let navigationGeneration = 0;
 
 /**
  * 페이지를 전환한다.
  * @param {string} pageName - 페이지 이름
  */
 async function navigateTo(pageName) {
+  const generation = ++navigationGeneration;
+  pageAbortController?.abort();
+  pageAbortController = new AbortController();
+  const signal = pageAbortController.signal;
+  const closedDialog = closeActiveDialog({ restore: false });
+  disconnectWebSocket();
   // 네비게이션 활성 상태 갱신
   navItems.forEach(item => {
     item.classList.toggle('active', item.dataset.page === pageName);
@@ -38,6 +49,7 @@ async function navigateTo(pageName) {
     'providers': renderProviders,
     'models': renderModels,
     'personas': renderPersonas,
+    'user-personas': renderUserPersonas,
     'lorebooks': renderLorebooks,
     'worldbooks': renderWorldbooks,
     'chat-profiles': renderChatProfiles,
@@ -47,7 +59,12 @@ async function navigateTo(pageName) {
 
   const render = renderers[pageName];
   if (render) {
-    await render(pageContainer);
+    try {
+      await render(pageContainer, { signal, generation });
+    } catch (error) {
+      if (error.name === 'AbortError' || signal.aborted || generation !== navigationGeneration) return;
+      throw error;
+    }
   } else {
     pageContainer.innerHTML = `
       <div class="card">
@@ -57,6 +74,11 @@ async function navigateTo(pageName) {
         </p>
       </div>
     `;
+  }
+  if (signal.aborted || generation !== navigationGeneration) return;
+  if (closedDialog) {
+    const destination = [...navItems].find(item => item.dataset.page === pageName);
+    destination?.focus();
   }
 }
 
@@ -93,7 +115,15 @@ async function init() {
     await navigateTo('chat');
   } catch (err) {
     console.error('초기 페이지 렌더링 실패:', err);
-    pageContainer.innerHTML = `<div class="card"><h2>⚠️ 초기화 오류</h2><pre style="color: var(--danger);">${err.stack || err.message}</pre></div>`;
+    const card = document.createElement('div');
+    card.className = 'card';
+    const heading = document.createElement('h2');
+    heading.textContent = '⚠️ 초기화 오류';
+    const message = document.createElement('p');
+    message.className = 'text-secondary';
+    message.textContent = '화면을 초기화하지 못했습니다. 새로고침 후 다시 시도하세요.';
+    card.append(heading, message);
+    pageContainer.replaceChildren(card);
   }
 }
 

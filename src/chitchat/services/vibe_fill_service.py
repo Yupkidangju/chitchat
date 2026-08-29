@@ -1,13 +1,14 @@
 # src/chitchat/services/vibe_fill_service.py
 # [v1.0.0] Vibe Fill 서비스 — 바이브 텍스트를 구조화된 AI Persona로 변환
 #
-# Provider의 LLM을 호출하여 14개 필드를 JSON으로 생성한 뒤,
+# Provider의 LLM을 호출하여 strict 10-section JSON draft를 생성한 뒤,
 # 도메인 로직(vibe_fill.py)으로 파싱하여 결과를 반환한다.
 # [v0.3.0] UserPreferences의 vibe_output_language 설정에 따라 출력 언어를 동적 적용한다.
 # UI 계층은 이 서비스를 통해 Vibe Fill 기능을 사용한다.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -44,10 +45,14 @@ from chitchat.secrets.key_store import KeyStore
 logger = logging.getLogger(__name__)
 
 
+class VibeReferenceValidationError(ValueError):
+    """선택된 Persona/Lore reference graph가 생성 전 검증에 실패했다."""
+
+
 class VibeFillService:
     """바이브 텍스트를 구조화된 AI Persona 필드로 변환하는 서비스.
 
-    Provider의 LLM을 호출하여 14개 필드를 JSON으로 생성한 뒤,
+    Provider의 LLM을 호출하여 strict 10-section JSON draft를 생성한 뒤,
     VibeFillResult로 변환하여 반환한다.
 
     사용 흐름:
@@ -67,13 +72,44 @@ class VibeFillService:
         self._providers = providers
         self._key_store = key_store
 
+    async def _collect_stream(
+        self,
+        adapter: Any,
+        profile: ProviderProfileData,
+        request: ChatCompletionRequest,
+        api_key: str | None,
+        *,
+        max_bytes: int = 256 * 1024,
+    ) -> str:
+        """Provider stream을 deadline과 byte cap 안에서 완전히 수집한다."""
+        stream = adapter.stream_chat(profile, request, api_key)
+        chunks: list[str] = []
+        total_bytes = 0
+        async with asyncio.timeout(profile.timeout_seconds):
+            try:
+                async for chunk in stream:
+                    delta = chunk.delta
+                    total_bytes += len(delta.encode("utf-8"))
+                    if total_bytes > max_bytes:
+                        raise ValueError("Provider 응답이 UTF-8 256 KiB 상한을 초과했습니다.")
+                    chunks.append(delta)
+            finally:
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+        full_text = "".join(chunks)
+        if not full_text.strip():
+            raise ValueError("Provider가 의미 있는 JSON 응답을 반환하지 않았습니다.")
+        return full_text
+
     async def generate_persona(
         self,
         vibe_text: str,
         provider_profile_id: str,
         model_id: str,
+        output_language: str | None = None,
     ) -> VibeFillResult:
-        """바이브 텍스트에서 AI Persona 14개 필드를 생성한다.
+        """바이브 텍스트에서 strict Persona v1 draft를 생성한다.
 
         Provider의 LLM을 호출하여 스트리밍 응답을 수집한 뒤,
         JSON으로 파싱하여 VibeFillResult를 반환한다.
@@ -84,7 +120,7 @@ class VibeFillService:
             model_id: 사용할 모델 ID.
 
         Returns:
-            VibeFillResult — success=True이면 fields에 14개 필드가 채워짐.
+            VibeFillResult — success=True이면 10개 content section이 검증됨.
         """
         # Provider 프로필 로드
         prov = self._repos.providers.get_by_id(provider_profile_id)
@@ -108,7 +144,7 @@ class VibeFillService:
                 )
 
         # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
-        output_lang = UserPreferences.instance().vibe_output_language
+        output_lang = output_language or UserPreferences.instance().vibe_output_language
 
         # 메시지 조립
         messages = [
@@ -119,7 +155,7 @@ class VibeFillService:
         # 생성 설정: 낮은 temperature로 안정적인 JSON 생성
         settings = ModelGenerationSettings(
             temperature=0.7,
-            max_output_tokens=2048,
+            max_output_tokens=8192,
         )
 
         request = ChatCompletionRequest(
@@ -145,9 +181,9 @@ class VibeFillService:
                 timeout_seconds=prov.timeout_seconds,
             )
 
-            full_text = ""
-            async for chunk in adapter.stream_chat(profile_data, request, api_key):
-                full_text += chunk.delta
+            full_text = await self._collect_stream(
+                adapter, profile_data, request, api_key,
+            )
 
             logger.info(
                 "Vibe Fill LLM 응답 수신 완료: %d 글자, provider=%s, model=%s",
@@ -158,7 +194,7 @@ class VibeFillService:
             logger.exception("Vibe Fill LLM 호출 실패")
             return VibeFillResult(
                 success=False,
-                error=f"LLM 호출 실패: {e}",
+                error=f"LLM 호출 실패: {type(e).__name__}",
             )
 
         # JSON 파싱
@@ -171,7 +207,7 @@ class VibeFillService:
     def _build_persona_sheet(self, persona_ids: list[str]) -> str | None:
         """AI Persona ID 목록에서 캐릭터 시트 텍스트를 조립한다.
 
-        Phase 1의 14개 필드를 구조화된 캐릭터 시트로 변환한다.
+        canonical AIPersona projection을 bounded 캐릭터 시트로 변환한다.
         persona_ids가 비어 있으면 None을 반환한다.
 
         Args:
@@ -182,12 +218,14 @@ class VibeFillService:
         """
         if not persona_ids:
             return None
+        if len(persona_ids) > 5 or len(set(persona_ids)) != len(persona_ids):
+            raise VibeReferenceValidationError("persona_ids는 중복 없는 1~5개여야 합니다.")
 
         sheets: list[str] = []
         for pid in persona_ids:
             ai = self._repos.ai_personas.get_by_id(pid)
             if not ai or not ai.enabled:
-                continue
+                raise VibeReferenceValidationError(f"활성 AIPersona를 찾을 수 없습니다: {pid}")
             lines = [f"[캐릭터: {ai.name}]"]
             basic_parts: list[str] = []
             if getattr(ai, "age", ""):
@@ -213,7 +251,10 @@ class VibeFillService:
                     lines.append(f"{label}: {value}")
             sheets.append("\n".join(lines))
 
-        return "\n\n".join(sheets) if sheets else None
+        result = "\n\n".join(sheets)
+        if len(result.encode("utf-8")) > 64 * 1024:
+            raise VibeReferenceValidationError("Persona generation context가 UTF-8 64 KiB를 초과합니다.")
+        return result or None
 
     async def generate_lore_entries(
         self,
@@ -222,6 +263,7 @@ class VibeFillService:
         provider_profile_id: str,
         model_id: str,
         persona_ids: list[str] | None = None,
+        output_language: str | None = None,
     ) -> LoreFillResult:
         """바이브 텍스트에서 로어 엔트리를 복수 건 생성한다.
 
@@ -244,7 +286,10 @@ class VibeFillService:
         persona_sheet = self._build_persona_sheet(persona_ids or [])
 
         # 기존 엔트리 목록 로드 (중복 방지)
-        existing_rows = self._repos.lore_entries.get_by_lorebook(lorebook_id)
+        existing_rows = [
+            row for row in self._repos.lore_entries.get_by_lorebook(lorebook_id)
+            if row.enabled
+        ][:64]
         existing_entries: list[tuple[str, list[str]]] = []
         for row in existing_rows:
             keys = json.loads(row.activation_keys_json)
@@ -275,7 +320,7 @@ class VibeFillService:
                 )
 
         # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
-        output_lang = UserPreferences.instance().vibe_output_language
+        output_lang = output_language or UserPreferences.instance().vibe_output_language
 
         # 메시지 조립
         messages = [
@@ -311,9 +356,9 @@ class VibeFillService:
                 timeout_seconds=prov.timeout_seconds,
             )
 
-            full_text = ""
-            async for chunk in adapter.stream_chat(profile_data, request, api_key):
-                full_text += chunk.delta
+            full_text = await self._collect_stream(
+                adapter, profile_data, request, api_key,
+            )
 
             logger.info(
                 "Lore Fill LLM 응답 수신 완료: %d 글자, provider=%s, model=%s",
@@ -324,7 +369,7 @@ class VibeFillService:
             logger.exception("Lore Fill LLM 호출 실패")
             return LoreFillResult(
                 success=False,
-                error=f"LLM 호출 실패: {e}",
+                error=f"LLM 호출 실패: {type(e).__name__}",
             )
 
         # JSON 배열 파싱
@@ -346,13 +391,30 @@ class VibeFillService:
         Returns:
             "제목 (키: 키워드1, 키워드2)" 형식의 요약 문자열 리스트.
         """
+        if len(lorebook_ids) > 5 or len(set(lorebook_ids)) != len(lorebook_ids):
+            raise VibeReferenceValidationError("lorebook_ids는 중복 없는 최대 5개여야 합니다.")
         summaries: list[str] = []
+        used = 0
         for lb_id in lorebook_ids:
+            if self._repos.lorebooks.get_by_id(lb_id) is None:
+                raise VibeReferenceValidationError(f"Lorebook을 찾을 수 없습니다: {lb_id}")
             rows = self._repos.lore_entries.get_by_lorebook(lb_id)
-            for row in rows:
+            active_rows = [row for row in rows if row.enabled]
+            if not active_rows:
+                raise VibeReferenceValidationError(
+                    f"선택한 Lorebook에 활성 Lore entry가 없습니다: {lb_id}",
+                )
+            for row in active_rows[:64]:
                 keys = json.loads(row.activation_keys_json)
                 key_str = ", ".join(keys)
-                summaries.append(f"{row.title} (키: {key_str})")
+                summary = f"{row.title} (키: {key_str})"
+                size = len(summary.encode("utf-8")) + 1
+                if used + size > 64 * 1024:
+                    raise VibeReferenceValidationError(
+                        "Lore generation context가 UTF-8 64 KiB를 초과합니다.",
+                    )
+                summaries.append(summary)
+                used += size
         return summaries
 
     async def generate_world_entries(
@@ -365,6 +427,7 @@ class VibeFillService:
         persona_ids: list[str] | None = None,
         lorebook_ids: list[str] | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        output_language: str | None = None,
     ) -> WorldFillResult:
         """카테고리를 청크로 나눠 여러 번 LLM 호출하여 세계관 엔트리를 생성한다.
 
@@ -465,7 +528,7 @@ class VibeFillService:
             )
 
             # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
-            output_lang = UserPreferences.instance().vibe_output_language
+            output_lang = output_language or UserPreferences.instance().vibe_output_language
 
             messages = [
                 ChatCompletionMessage(role="system", content=get_world_system_prompt(output_lang)),
@@ -482,9 +545,9 @@ class VibeFillService:
 
             # LLM 스트리밍 호출
             try:
-                full_text = ""
-                async for chunk in adapter.stream_chat(profile_data, request, api_key):
-                    full_text += chunk.delta
+                full_text = await self._collect_stream(
+                    adapter, profile_data, request, api_key,
+                )
 
                 logger.info(
                     "World Fill 청크 %d/%d 완료: %d 글자, 카테고리=%s",
@@ -494,21 +557,16 @@ class VibeFillService:
 
             except Exception as e:
                 logger.exception("World Fill 청크 %d LLM 호출 실패", chunk_idx + 1)
-                # 부분 실패 — 이전 청크 결과는 유지하고 에러 기록
-                if all_entries:
-                    return WorldFillResult(
-                        success=True,
-                        entries=all_entries,
-                        error=f"청크 {chunk_idx + 1}/{total_chunks} 실패: {e} (이전 {len(all_entries)}개는 유지)",
-                        raw_response="\n---\n".join(raw_responses),
-                    )
                 return WorldFillResult(
                     success=False,
-                    error=f"LLM 호출 실패 (청크 {chunk_idx + 1}): {e}",
+                    error=f"LLM 호출 실패 (청크 {chunk_idx + 1}): {type(e).__name__}",
+                    raw_response="\n---\n".join(raw_responses),
                 )
 
             # 청크 결과 파싱
-            chunk_result = parse_world_response(full_text)
+            chunk_result = parse_world_response(
+                full_text, allowed_categories=set(chunk_keys),
+            )
             if chunk_result.success:
                 all_entries.extend(chunk_result.entries)
                 # 연쇄 컨텍스트: 이번 청크 제목을 다음 청크에 전달
@@ -516,6 +574,11 @@ class VibeFillService:
             else:
                 logger.warning(
                     "World Fill 청크 %d 파싱 실패: %s", chunk_idx + 1, chunk_result.error,
+                )
+                return WorldFillResult(
+                    success=False,
+                    error=f"청크 {chunk_idx + 1}/{total_chunks} 검증 실패: {chunk_result.error}",
+                    raw_response="\n---\n".join(raw_responses),
                 )
 
         if not all_entries:

@@ -20,7 +20,7 @@ const DEFAULT_PROMPT_BLOCKS = [
 /**
  * 프롬프트 순서 페이지를 렌더링한다.
  */
-export async function renderPromptOrder(container) {
+export async function renderPromptOrder(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <h2 class="card-title">📝 프롬프트 순서</h2>
@@ -42,7 +42,8 @@ export async function renderPromptOrder(container) {
 
   // ChatProfile 목록 로드
   try {
-    const profiles = await apiGet('/chat-profiles');
+    const profiles = await apiGet('/chat-profiles', { signal });
+    if (signal?.aborted) return;
     const select = document.getElementById('po-profile-select');
     profiles.forEach(p => {
       const opt = document.createElement('option');
@@ -50,7 +51,10 @@ export async function renderPromptOrder(container) {
       opt.textContent = p.name;
       select.appendChild(opt);
     });
-  } catch { /* 무시 */ }
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+  }
+  if (signal?.aborted) return;
 
   document.getElementById('po-profile-select').addEventListener('change', async (e) => {
     const profileId = e.target.value;
@@ -71,7 +75,7 @@ export async function renderPromptOrder(container) {
     switch (el.dataset.action) {
       case 'moveBlock': moveBlock(parseInt(el.dataset.index), parseInt(el.dataset.dir)); break;
     }
-  });
+  }, { signal });
 }
 
 // 현재 블록 순서 (상태)
@@ -131,11 +135,17 @@ function renderBlocks() {
       <span class="block-label">${block.label}</span>
       <span class="block-key text-secondary">(${block.key})</span>
       <div class="block-controls">
-        <button class="btn btn-sm" data-action="moveBlock" data-index="${i}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>▲</button>
-        <button class="btn btn-sm" data-action="moveBlock" data-index="${i}" data-dir="1" ${i === currentBlockOrder.length - 1 ? 'disabled' : ''}>▼</button>
+        <button class="btn btn-sm" data-action="moveBlock">▲</button>
+        <button class="btn btn-sm" data-action="moveBlock">▼</button>
       </div>
     </div>
   `).join('');
+  blocksEl.querySelectorAll('.prompt-block-item').forEach((item, index) => {
+    const [up, down] = item.querySelectorAll('[data-action="moveBlock"]');
+    up.dataset.index = String(index); up.dataset.dir = '-1'; up.disabled = index === 0;
+    down.dataset.index = String(index); down.dataset.dir = '1';
+    down.disabled = index === currentBlockOrder.length - 1;
+  });
 }
 
 function moveBlock(index, direction) {

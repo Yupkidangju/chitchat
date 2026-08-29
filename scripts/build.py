@@ -320,50 +320,33 @@ def get_dir_size(path: Path) -> int:
 # ──────────────────────────────────────────────────────────────
 
 def _ensure_project_installed() -> bool:
-    """프로젝트 패키지(chitchat)가 설치되어 있는지 확인하고, 없으면 설치한다."""
+    """프로젝트 패키지 설치 여부만 확인한다. 빌드 중 설치하지 않는다."""
     try:
         import chitchat  # noqa: F401
         return True
     except ImportError:
         pass
 
-    # pip install -e ".[dev]" 로 개발 모드 설치
-    print(f"  {_cyan('▶')} 프로젝트 의존성 설치 중 (pip install -e '.[dev]')...")
-    ok, _ = run_cmd(
-        [sys.executable, "-m", "pip", "install", "-e", ".[dev]"],
-        capture=True,
-    )
-    if ok:
-        print(f"  {_green('✓')} 프로젝트 의존성 설치 완료")
-    else:
-        print(f"  {_red('✗')} 프로젝트 의존성 설치 실패")
-    return ok
+    print(f"  {_red('✗')} 프로젝트 패키지 미설치 — requirements.lock으로 환경을 먼저 준비하세요")
+    return False
 
 
 def _ensure_pyinstaller() -> bool:
-    """PyInstaller가 설치되어 있는지 확인하고, 없으면 자동 설치한다."""
+    """PyInstaller 설치 여부만 확인한다. 빌드 중 설치하지 않는다."""
     try:
         import PyInstaller  # noqa: F401
         return True
     except ImportError:
         pass
 
-    print(f"  {_cyan('▶')} PyInstaller 자동 설치 중...")
-    ok, _ = run_cmd(
-        [sys.executable, "-m", "pip", "install", "pyinstaller>=6.20,<7"],
-        capture=True,
-    )
-    if ok:
-        print(f"  {_green('✓')} PyInstaller 설치 완료")
-    else:
-        print(f"  {_red('✗')} PyInstaller 설치 실패")
-    return ok
+    print(f"  {_red('✗')} PyInstaller 미설치 — requirements.lock으로 환경을 먼저 준비하세요")
+    return False
 
 
 def check_prerequisites() -> tuple[bool, list[str]]:
     """빌드에 필요한 모든 전제 조건을 확인한다.
 
-    PyInstaller와 프로젝트 의존성이 없으면 자동 설치를 시도한다.
+    PyInstaller와 프로젝트 의존성이 없으면 fail-closed한다.
     반환: (모두 통과 여부, 경고 메시지 리스트)
     """
     warnings: list[str] = []
@@ -390,25 +373,18 @@ def check_prerequisites() -> tuple[bool, list[str]]:
         import chitchat  # noqa: F401
         print(f"  {_green('✓')} 프로젝트 패키지 (chitchat)")
     except ImportError:
-        print(f"  {_yellow('△')} 프로젝트 패키지 미설치 — 자동 설치합니다")
+        print(f"  {_red('✗')} 프로젝트 패키지 미설치")
         if not _ensure_project_installed():
             all_ok = False
 
-    # 4. PyInstaller (없으면 자동 설치)
+    # 4. PyInstaller (없으면 fail-closed)
     try:
         import PyInstaller
         print(f"  {_green('✓')} PyInstaller {PyInstaller.__version__}")
     except ImportError:
-        print(f"  {_yellow('△')} PyInstaller 미설치 — 자동 설치합니다")
-        if _ensure_pyinstaller():
-            try:
-                import PyInstaller
-                print(f"  {_green('✓')} PyInstaller {PyInstaller.__version__}")
-            except ImportError:
-                print(f"  {_red('✗')} PyInstaller 설치 확인 실패")
-                all_ok = False
-        else:
-            all_ok = False
+        print(f"  {_red('✗')} PyInstaller 미설치")
+        _ensure_pyinstaller()
+        all_ok = False
 
     # 5. chitchat.spec
     if SPEC_FILE.exists():

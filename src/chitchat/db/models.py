@@ -206,6 +206,7 @@ class WorldEntryRow(Base):
         Text, ForeignKey("worldbooks.id"), nullable=False
     )
     title: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(Text, nullable=False, default="")
     content: Mapped[str] = mapped_column(Text, nullable=False)
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
     enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

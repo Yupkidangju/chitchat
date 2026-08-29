@@ -7,8 +7,10 @@
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
 import { getState, setState } from '../store.js';
+import { activateDialog, closeDialog } from '../dialog.js';
 import {
   MAX_RENDERED_MESSAGES,
+  bindMessageBubble,
   enforceMessageDomLimit,
   renderMessageBubble,
 } from './chat_utils.js'; // 사용 및 re-export 겸용
@@ -17,6 +19,8 @@ import {
 let _connectWebSocket = null;
 let loadedMessageCount = 0;
 let nextBefore = null;
+let historyLoading = false;
+const renderedMessageIds = new Set();
 async function getConnectWebSocket() {
   if (!_connectWebSocket) {
     const mod = await import('./chat_composer.js');
@@ -29,22 +33,28 @@ async function getConnectWebSocket() {
  * 세션 목록을 API에서 가져와 #session-list에 렌더링한다.
  * [v1.1.1] onclick 인라인 → data-session-id + 이벤트 위임으로 전환
  */
-export async function loadSessions() {
+export async function loadSessions({ signal } = {}) {
   const listEl = document.getElementById('session-list');
   try {
-    const sessions = await apiGet('/sessions');
+    const sessions = await apiGet('/sessions', { signal });
+    if (signal?.aborted) return;
     if (sessions.length === 0) {
       listEl.innerHTML = `<p class="session-empty">세션이 없습니다</p>`;
       return;
     }
     const currentId = getState('currentSessionId');
     listEl.innerHTML = sessions.map(s => `
-      <div class="session-item ${s.id === currentId ? 'active' : ''}"
-           data-session-id="${s.id}">
+      <button type="button" class="session-item">
         <div class="session-title">${escapeHtml(s.title)}</div>
         <div class="session-status">${s.status}</div>
-      </div>
+      </button>
     `).join('');
+    listEl.querySelectorAll('.session-item').forEach((item, index) => {
+      const active = sessions[index].id === currentId;
+      item.dataset.sessionId = sessions[index].id;
+      item.ariaPressed = String(active);
+      item.classList.toggle('active', active);
+    });
 
     // [v1.1.1] 이벤트 위임 — 세션 클릭 핸들러
     listEl.querySelectorAll('[data-session-id]').forEach(el => {
@@ -53,6 +63,7 @@ export async function loadSessions() {
       });
     });
   } catch (err) {
+    if (err.name === 'AbortError') return;
     showToast(`세션 목록 로딩 실패: ${err.message}`, 'error', 5000);
     listEl.innerHTML = `<p class="session-empty">세션을 불러올 수 없습니다</p>`;
   }
@@ -72,9 +83,14 @@ export async function selectSession(sessionId) {
   try {
     const session = await apiGet(`/sessions/${sessionId}?limit=50`);
     loadedMessageCount = session.messages?.length || 0;
+    renderedMessageIds.clear();
+    for (const message of session.messages || []) renderedMessageIds.add(message.id);
     nextBefore = session.next_before;
     if (session.messages && session.messages.length > 0) {
       messagesEl.innerHTML = historyPageHtml(session.messages, session.has_more);
+      [...messagesEl.querySelectorAll('.message')].forEach((element, index) => {
+        bindMessageBubble(element, session.messages[index]);
+      });
       messagesEl.scrollTop = messagesEl.scrollHeight;
     } else {
       messagesEl.innerHTML = '<div class="chat-empty"><p>아직 메시지가 없습니다. 대화를 시작하세요!</p></div>';
@@ -106,26 +122,37 @@ function historyPageHtml(messages, hasMore) {
 
 export async function loadOlderMessages() {
   const sessionId = getState('currentSessionId');
-  if (!sessionId || !nextBefore || loadedMessageCount >= MAX_RENDERED_MESSAGES) return;
+  if (!sessionId || !nextBefore || historyLoading || loadedMessageCount >= MAX_RENDERED_MESSAGES) return;
   const messagesEl = document.getElementById('chat-messages');
   const remainingSlots = MAX_RENDERED_MESSAGES - messagesEl.querySelectorAll('.message').length;
   if (remainingSlots <= 0) return;
   const pageLimit = Math.min(50, remainingSlots);
   try {
+    historyLoading = true;
     const page = await apiGet(
       `/sessions/${sessionId}?limit=${pageLimit}&before=${encodeURIComponent(nextBefore)}`,
     );
     document.getElementById('btn-load-older')?.remove();
-    loadedMessageCount += page.messages?.length || 0;
+    const uniqueMessages = (page.messages || []).filter(message => {
+      if (renderedMessageIds.has(message.id)) return false;
+      renderedMessageIds.add(message.id);
+      return true;
+    });
+    loadedMessageCount += uniqueMessages.length;
     nextBefore = page.next_before;
     const canLoadMore = page.has_more && loadedMessageCount < MAX_RENDERED_MESSAGES;
     messagesEl.insertAdjacentHTML(
-      'afterbegin', historyPageHtml(page.messages || [], canLoadMore),
+      'afterbegin', historyPageHtml(uniqueMessages, canLoadMore),
     );
+    [...messagesEl.querySelectorAll('.message')]
+      .slice(0, uniqueMessages.length)
+      .forEach((element, index) => bindMessageBubble(element, uniqueMessages[index]));
     enforceMessageDomLimit(messagesEl);
     loadedMessageCount = messagesEl.querySelectorAll('.message').length;
   } catch (err) {
     showToast(`이전 메시지 로드 실패: ${err.message}`, 'error', 5000);
+  } finally {
+    historyLoading = false;
   }
 }
 
@@ -145,7 +172,7 @@ export async function loadOlderMessages() {
 export async function showNewSessionModal() {
   // 기존 모달 제거 후 새로 생성 (body 직속, 최상위 레이어)
   let modal = document.getElementById('session-modal');
-  if (modal) modal.remove();
+  if (modal) closeDialog(modal, { remove: true, restore: false });
   modal = document.createElement('div');
   modal.id = 'session-modal';
   modal.className = 'modal';
@@ -162,14 +189,6 @@ export async function showNewSessionModal() {
     ]);
   } catch { /* 빈 배열 유지 */ }
 
-  const cpOptions = chatProfiles.map(p =>
-    `<option value="${p.id}">${escapeHtml(p.name)}</option>`
-  ).join('');
-
-  // UserPersona가 없으면 자동 생성 옵션 제공
-  let upOptions = userPersonas.map(p =>
-    `<option value="${p.id}">${escapeHtml(p.name)}</option>`
-  ).join('');
   const hasUserPersonas = userPersonas.length > 0;
 
   modal.innerHTML = `
@@ -184,7 +203,6 @@ export async function showNewSessionModal() {
           <label>채팅 프로필</label>
           <select id="ns-chat-profile" class="input" required>
             <option value="">선택하세요</option>
-            ${cpOptions}
           </select>
           ${chatProfiles.length === 0 ? '<p class="text-secondary" style="font-size: 0.8rem; margin-top: 0.3rem;">⚠️ 먼저 채팅 프로필을 생성하세요.</p>' : ''}
         </div>
@@ -193,11 +211,13 @@ export async function showNewSessionModal() {
           ${hasUserPersonas ? `
             <select id="ns-user-persona" class="input" required>
               <option value="">선택하세요</option>
-              ${upOptions}
             </select>
           ` : `
-            <p class="text-secondary" style="font-size: 0.8rem;">사용자 페르소나가 없습니다. 기본 페르소나를 자동으로 생성합니다.</p>
+            <p class="text-secondary" style="font-size: 0.8rem;">첫 사용자 역할을 직접 작성하세요.</p>
             <input type="hidden" id="ns-user-persona" value="__auto_create__">
+            <input type="text" id="ns-user-name" class="input" placeholder="내 역할 이름" required>
+            <textarea id="ns-user-description" class="input" rows="2" placeholder="이 세계에서의 내 역할"></textarea>
+            <textarea id="ns-user-boundaries" class="input" rows="2" placeholder="넘지 말아야 할 경계"></textarea>
           `}
         </div>
         <div class="form-actions">
@@ -207,10 +227,19 @@ export async function showNewSessionModal() {
       </form>
     </div>
   `;
+  const addOptions = (select, rows) => {
+    for (const row of rows) {
+      const option = document.createElement('option'); option.value = row.id;
+      option.textContent = row.name; select.appendChild(option);
+    }
+  };
+  addOptions(document.getElementById('ns-chat-profile'), chatProfiles);
+  if (hasUserPersonas) addOptions(document.getElementById('ns-user-persona'), userPersonas);
+  activateDialog(modal, { initialFocus: '#ns-title', label: '새 채팅 세션' });
 
   // 취소 버튼 이벤트 (인라인 onclick 대체)
   document.getElementById('btn-cancel-session').addEventListener('click', () => {
-    document.getElementById('session-modal')?.remove();
+    closeDialog(modal, { remove: true });
   });
 
   document.getElementById('new-session-form').addEventListener('submit', async (e) => {
@@ -228,8 +257,9 @@ export async function showNewSessionModal() {
     if (userPersonaId === '__auto_create__' || !userPersonaId) {
       try {
         const up = await apiPost('/user-personas', {
-          name: '기본 사용자',
-          description: '기본 사용자 페르소나',
+          name: document.getElementById('ns-user-name')?.value.trim(),
+          description: document.getElementById('ns-user-description')?.value.trim() || '',
+          boundaries: document.getElementById('ns-user-boundaries')?.value.trim() || '',
         });
         userPersonaId = up.id;
       } catch (err) {
@@ -244,7 +274,7 @@ export async function showNewSessionModal() {
         chat_profile_id: chatProfileId,
         user_persona_id: userPersonaId,
       });
-      modal.remove();
+      closeDialog(modal, { remove: true });
       await loadSessions();
       await selectSession(session.id);
     } catch (err) {

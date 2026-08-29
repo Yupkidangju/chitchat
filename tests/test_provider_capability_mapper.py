@@ -27,6 +27,7 @@ class TestGeminiMapper:
             "input_token_limit": 1048576,
             "output_token_limit": 65536,
             "supported_generation_methods": ["generateContent", "countTokens"],
+            "supported_response_mime_types": ["text/plain", "application/json"],
         }
         cap = map_gemini_model(raw)
 
@@ -52,6 +53,7 @@ class TestGeminiMapper:
         }
         cap = map_gemini_model(raw)
         assert cap.model_id == "gemini-pro"
+        assert cap.supports_json_mode is False
 
     def test_gemini_no_generate_content(self) -> None:
         """generateContent 미지원 모델의 json_mode가 False인지 확인한다."""
@@ -92,6 +94,13 @@ class TestOpenRouterMapper:
         # max_tokens → max_output_tokens로 매핑
         assert "max_output_tokens" in cap.supported_parameters
         assert "seed" not in cap.supported_parameters
+        assert cap.supports_json_mode is False
+
+    def test_openrouter_json_mode_requires_explicit_raw_signal(self) -> None:
+        cap = map_openrouter_model({
+            "id": "test/json", "supported_parameters": ["response_format"],
+        })
+        assert cap.supports_json_mode is True
 
     def test_openrouter_no_top_provider(self) -> None:
         """top_provider가 없을 때 max_output_tokens가 None인지 확인한다."""

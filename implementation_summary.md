@@ -121,7 +121,7 @@ class BaseRepository(Generic[T]):
 | `prompt_assembler.py` | `assemble_prompt()`: PromptOrder에 따라 블록 조합, 토큰 예측, 히스토리 잘라내기 |
 | `lorebook_matcher.py` | `match_lore_entries()`: 최근 8개 메시지 키워드 매칭, 우선순위 정렬, 토큰 예산 제한 |
 | `chat_session.py` | `ChatSessionData`, `ChatMessageData` 타입, 상태 전이 검증 함수 |
-| `vibe_fill.py` | Phase 1~3 바이브 생성 도메인 (14개 필드 Persona, 다중 Lorebook, 10개 카테고리 Worldbook 프롬프트 및 응답 파싱) |
+| `vibe_fill.py` | strict 10-section Persona와 bounded Lore/World draft 파싱 |
 
 ### 4.4 providers/
 
@@ -165,7 +165,7 @@ class BaseRepository(Generic[T]):
 | `js/pages/chat_utils.js` | 공용 유틸리티 (`renderMessageBubble`) — 순환 import 방지 |
 | `js/pages/providers.js` | Provider CRUD + 연결 테스트 |
 | `js/pages/models.js` | ModelProfile CRUD |
-| `js/pages/personas.js` | VibeFill AI 생성 + 9섹션 편집 |
+| `js/pages/personas.js` | VibeFill strict draft 생성 + 명시적 승인 + 10-section 편집 |
 | `js/pages/lorebooks.js` | Lorebook + LoreEntry CRUD + AI Vibe Fill |
 | `js/pages/worldbooks.js` | Worldbook + WorldEntry CRUD + AI Vibe Fill |
 | `js/pages/chat_profiles.js` | ChatProfile 다중 선택 조합 |
@@ -225,7 +225,7 @@ def new_id(prefix: str) -> str:
 
 ### 5.5 Vibe Fill (AI Generation) 알고리즘 (v0.2.0)
 
-**Phase 1 (Persona)**: 바이브 문자열 → `VIBE_FILL_SYSTEM_PROMPT` 주입 → JSON 14개 필드 파싱 → 기존/신규 AI Persona에 할당.
+**Phase 1 (Persona)**: 바이브 문자열 → strict versioned 10-section draft → 사용자 검토/승인 → canonical AIPersona와 runtime policy 투영.
 **Phase 2 (Lorebook)**: 바이브 + Persona → `LORE_FILL_SYSTEM_PROMPT` 주입 → JSON 배열 파싱 → 중복 키/제목 검증 → 임시 목록 생성 → UI에서 체크 항목만 Append DB.
 **Phase 3 (Worldbook)**: 바이브 + Persona(2) + Lorebook(2) → 10개 카테고리(역사, 지리 등)를 4그룹(청크)으로 분할 → `WORLD_FILL_SYSTEM_PROMPT`에 이전 청크의 생성 제목 목록 주입 → 연쇄 호출 → 응답 병합 → UI에서 선택 Append.
 
@@ -353,7 +353,7 @@ v1.1.2 6차 감사 및 보안 강화 Remediation         ✅ 완료 (CORS 제한
 | 채팅 유틸 | `chat_utils.js` | `renderMessageBubble` — 순환 import 방지용 분리 모듈 | ✅ |
 | 공급자 | `providers.js` | CRUD, 연결 테스트, 모델 캐시, 이벤트 위임 | ✅ |
 | 모델 설정 | `models.js` | ModelProfile CRUD, Provider 연동 모델 선택, 이벤트 위임 | ✅ |
-| 페르소나 | `personas.js` | VibeFill AI 생성 + 9섹션 접이식 편집 + JSON 토글, 이벤트 위임 | ✅ |
+| 페르소나 | `personas.js` | VibeFill draft 승인 + 10-section 접이식 편집 + JSON 토글 | ✅ |
 | 로어북 | `lorebooks.js` | CRUD + LoreEntry 관리 + AI Vibe Fill + 이벤트 위임 | ✅ |
 | 월드북 | `worldbooks.js` | CRUD + WorldEntry 관리 + AI Vibe Fill + 이벤트 위임 | ✅ |
 | 채팅 프로필 | `chat_profiles.js` | 다중 선택 조합, 이벤트 위임 | ✅ |
@@ -395,6 +395,53 @@ v1.1.2 6차 기술 감사 및 보안 강화 작업을 통해 시스템 안전성
 ## 12. v1.2.0 Turn 8 remediation 완료
 
 > 상태: **기능 구현 및 Turn 8 literal checklist 완료, 전체 audit gate HOLD**. 최신 계약은 spec.md §19.2.8과 DD-34다. `docs/audit/audit_report_9.md`는 coder remediation evidence이며, 2026-08-29 기준 독립 report 10은 기능 finding을 Verified로 유지하되 FIN-F019/XPF-F003 문서 provenance 복구 전까지 HOLD로 판정했다. 이후 판정은 `docs/audit/`의 더 높은 번호 독립 read-only 보고서가 대체한다.
+
+### 12.8 Multi-audit Turn 2 remediation
+
+- 상태: coder verification 완료, 새 numbered independent audit 대기.
+- strict Persona/Lore/World draft와 승인 batch, capability/reference validation, closed Provider/WS completion, grounded post-turn, identity/migration/delete 경계를 구현했다.
+- all-character/facts/hooks/status UI, UserPersona, pre/post payload inspector, compact drawer, keyboard/ARIA/DOM safety를 구현했다.
+- 증거: `docs/remediation/turn2_remediation_evidence.md` — 294 tests, build, packaged DB, Chrome/CDP.
+
+### 12.9 Independent Turn 3 residual remediation
+
+- nested Persona schema, active bounded Vibe references, atomic cache swap을 적용했다.
+- cleanup deadline, monitored WS sender, symmetric grounding/name mapping과 shared failed attribution을 적용했다.
+- compact Settings/reconnect를 적용했다. 당시 공용 dialog/property-only control 완료 표기는 coder claim이었으며 Turn 4 독립 감사에서 focus remove 경로와 ARIA/dataset sink가 반증됐다.
+- fresh hash-locked venv에서 303 tests와 build를 통과했다.
+- coder evidence: `docs/remediation/turn3_remediation_evidence.md`; 독립 판정은 `docs/multi_audit/4/final_audit_report_4.md`의 HOLD다.
+
+### 12.10 Turn 4 residual remediation
+
+- 상태: coder remediation과 fresh locked verification 완료, Turn 5 독립 재감사 전까지 HOLD.
+- 범위: dynamic-map item bounds, typed Scene evidence, 모든 dialog close focus, whole-frontend attribute sink, stable reference 422/WS error.
+- 계약: spec §19.3.2 및 DD-37. 실행 증거는 `docs/remediation/turn4_remediation_evidence.md`에 누적한다.
+
+### 12.11 Turn 5 residual remediation
+
+- 상태: coder remediation과 fresh locked verification 완료, Turn 6 독립 재감사 전까지 HOLD.
+- Scene evidence는 text target 직접 결합, canonical character name, 코드 소유 flag alias/state mapping과 2,000자/227-operation capacity를 사용한다.
+- SPA navigation은 route별 AbortController가 persistent delegation을 단일 소유하며 abort된 async renderer는 listener를 등록하지 않는다.
+- `scripts/verify_spa_lifecycle.mjs`로 10개 page의 1/2/10회 왕복, endpoint별 action 1회, dialog visible/focus를 package에서 재현한다.
+- 계약: spec §19.3.3 및 DD-38. 실행 증거는 `docs/remediation/turn5_remediation_evidence.md`다.
+
+### 12.12 Turn 6 rapid-navigation remediation
+
+- 상태: coder remediation과 fresh locked verification 완료, Turn 7 독립 재감사 전까지 HOLD.
+- router generation/AbortController가 10개 renderer의 navigation authority이며 REST helper가 signal을 fetch까지 전달한다.
+- 모든 primary await는 abort/stale guard 뒤에서만 DOM/listener/focus를 commit한다. AbortError는 expected cancellation로 숨긴다.
+- `scripts/verify_spa_rapid_navigation.mjs`가 page별 500ms primary delay와 10ms away-navigation을 package에서 검증한다.
+- normal 1/2/10 lifecycle fixture와 delayed 10/10 matrix가 모두 PASS했다.
+- 계약: spec §19.3.4, DD-39, designs.md §19. 증거는 `docs/remediation/turn6_remediation_evidence.md`다.
+
+### 12.13 Turn 7 durable mutation remediation
+
+- 상태: coder remediation과 fresh locked verification 완료, Turn 8 독립 재감사 전까지 HOLD.
+- UserPersona create/update/delete와 Settings save/reset은 navigation signal과 분리해 server durable completion을 보장한다.
+- mutation await 뒤 stale route는 toast/DOM refresh/focus를 commit하지 않고 current route의 실제 오류만 표시한다.
+- `scripts/verify_spa_mutation_navigation.mjs`가 500ms mutation delay, 10ms away-navigation, API 재조회 durable outcome을 검증한다.
+- mutation 5/5, primary rapid 10/10, normal 1/2/10 lifecycle이 packaged Chrome에서 PASS했다.
+- 계약: spec §19.3.5, DD-40, designs.md §19.1. 증거는 `docs/remediation/turn7_remediation_evidence.md`다.
 
 ### 12.1 목표 런타임 흐름
 
@@ -445,7 +492,7 @@ v1.1.2 6차 기술 감사 및 보안 강화 작업을 통해 시스템 안전성
 | `src/chitchat/services/prompt_service.py` | SceneState prompt block 생성/전달 | S |
 | `src/chitchat/api/routes/chat.py` | 두 GET API와 WebSocket done 확장 | M |
 | `frontend/js/pages/chat_composer.js` | Turn/Scene Inspector 탭과 CTA | M |
-| `frontend/js/api.js` | 기존 `apiGet` 재사용; 신규 transport helper 금지 | XS/변경 없음 우선 |
+| `frontend/js/api.js` | REST helper의 optional AbortSignal을 fetch까지 전달 | S |
 | `frontend/css/components.css` | 상태 배지와 Inspector 섹션 | S |
 
 ### 12.4 알고리즘 메모
@@ -513,7 +560,7 @@ DB migration과 public WebSocket 계약 변경 전에 도메인 타입을 먼저
 
 ### 12.7 remediation 결과
 
-- Persona/Vibe Fill/ChatProfile/DynamicState의 runtime identity를 `AIPersona(ai_)`로 통일하고 9섹션 원문은 `source_persona_json`에 보존한다.
+- Persona/Vibe Fill/ChatProfile/DynamicState의 runtime identity를 `AIPersona(ai_)`로 통일하고 strict 10-section 원문/policy는 `source_persona_json`에 보존·소비한다.
 - SceneState active facts/hooks와 character별 bounded DynamicState를 다음 prompt에 역전파한다.
 - strict PromptOrder, total context allocator, 최근 64-message contiguous history, input/output/snapshot/blob hard cap을 적용한다.
 - session single-writer, 명시적 user message linkage, TurnResult unique, Scene/Dynamic DB CAS, durable failure, 전체 graph delete를 적용한다.

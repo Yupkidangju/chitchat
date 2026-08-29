@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 import pytest
-from chitchat.db.models import Base
+from chitchat.db.models import AIPersonaRow, Base, ChatProfileRow, UserPersonaRow
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.domain.chat_session import InvalidSessionTransitionError
 from chitchat.services.chat_service import ChatService
@@ -19,6 +19,18 @@ def _make_chat_service() -> ChatService:
     Base.metadata.create_all(engine)
     sf = sessionmaker(bind=engine)
     repos = RepositoryRegistry(sf)
+    repos.user_personas.upsert(UserPersonaRow(
+        id="up_1", name="User", description="사용자", enabled=1,
+    ))
+    repos.ai_personas.upsert(AIPersonaRow(
+        id="ai_1", name="AI", role_name="캐릭터", personality="성격",
+        speaking_style="말투", source_persona_json="{}", enabled=1,
+    ))
+    repos.chat_profiles.upsert(ChatProfileRow(
+        id="cp_1", name="Chat", model_profile_id="mp_1",
+        ai_persona_ids_json='["ai_1"]', lorebook_ids_json="[]",
+        worldbook_ids_json="[]", prompt_order_json="[]", system_base="system",
+    ))
     providers = ProviderRegistry()
     key_store = MagicMock(spec=KeyStore)
     prompt_svc = PromptService(repos)
@@ -126,7 +138,9 @@ class TestStateTransition:
         self, recoverable_status: str,
     ) -> None:
         svc = _make_chat_service()
-        session = svc.create_session("세션", "cp_missing", "up_1")
+        session = svc.create_session("세션", "cp_1", "up_1")
+        session.chat_profile_id = "cp_missing"
+        session = svc._repos.chat_sessions.upsert(session)
         session = svc._transition(session, "active")
         session = svc._transition(session, "streaming")
         session = svc._transition(session, recoverable_status)  # type: ignore[arg-type]
@@ -136,5 +150,5 @@ class TestStateTransition:
             session.id, lambda _chunk: None, lambda *_args: None,
             errors.append, user_message_id=user.id,
         )
-        assert errors == ["ChatProfile을 찾을 수 없습니다"]
+        assert errors == ["AI 스트리밍 처리에 실패했습니다."]
         assert svc.get_session(session.id).status == "failed"  # type: ignore[union-attr]

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PrimitiveFlag = str | int | bool
 FLAG_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+MAX_SCENE_EVIDENCE_ITEMS = 227
 
 def _validate_string_list(lst: list[str], field_name: str) -> list[str]:
     """문자열 리스트의 개별 원소 길이(1..500자, strip 적용)와 중복을 검증한다."""
@@ -161,6 +162,27 @@ class SceneState(BaseModel):
         )
 
 
+SceneMutationOperation = Literal[
+    "location_set", "time_set", "summary_set",
+    "character_enter", "character_leave",
+    "event_add", "event_resolve", "fact_add", "fact_remove",
+    "hook_add", "hook_resolve", "flag_set", "flag_remove",
+]
+EvidenceSourceMessage = Literal["user", "assistant"]
+
+
+class SceneMutationEvidence(BaseModel):
+    """Scene mutation 하나의 current-turn provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation: SceneMutationOperation
+    canonical_target: str = Field(min_length=1, max_length=2_000)
+    normalized_claim: str = Field(min_length=1, max_length=2_000)
+    source_message: EvidenceSourceMessage
+    source_span: str = Field(min_length=1, max_length=2_000)
+
+
 class SceneStatePatch(BaseModel):
     """세계 상태를 갱신하기 위한 패치 제안 도메인 객체."""
     model_config = ConfigDict(extra="forbid")
@@ -179,6 +201,9 @@ class SceneStatePatch(BaseModel):
     hooks_resolved: list[str] = Field(default_factory=list, max_length=16)
     flags_set: dict[str, PrimitiveFlag] = Field(default_factory=dict)
     flags_removed: list[str] = Field(default_factory=list, max_length=32)
+    evidence: list[SceneMutationEvidence] = Field(
+        default_factory=list, max_length=MAX_SCENE_EVIDENCE_ITEMS,
+    )
 
     @model_validator(mode="after")
     def validate_patch(self) -> "SceneStatePatch":
@@ -224,7 +249,7 @@ TurnOutcome = Literal[
     "no_state_change",
 ]
 AnalysisStatus = Literal["applied", "no_change", "failed"]
-DynamicStateMode = Literal["ai", "keyword_fallback", "unchanged"]
+DynamicStateMode = Literal["ai", "unchanged"]
 
 
 class TurnResult(BaseModel):

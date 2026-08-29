@@ -23,8 +23,7 @@ from chitchat.domain.provider_contracts import (
     ChatCompletionMessage, ChatCompletionRequest, ChatSessionStatus, ModelGenerationSettings,
 )
 from chitchat.providers.registry import ProviderRegistry
-from chitchat.secrets.key_store import KeyStore
-from chitchat.domain.dynamic_state import DynamicCharacterState
+from chitchat.secrets.key_store import KeyStore, KeyStoreError
 from chitchat.domain.scene import SceneState
 from chitchat.services.dynamic_state_engine import DynamicStateEngine
 from chitchat.services.prompt_service import PromptService
@@ -61,16 +60,24 @@ class ChatService:
         self._prompt_svc = prompt_service
         self._dse = dynamic_state_engine
         self._pta = post_turn_analyzer
-        self._current_task: asyncio.Task | None = None  # type: ignore[type-arg]
+        self._session_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._session_frame_limiters: defaultdict[str, FrameRateLimiter] = defaultdict(FrameRateLimiter)
         self._session_pending_turns: defaultdict[str, int] = defaultdict(int)
         self._ws_capabilities: dict[str, str] = {}
+        self._session_ws_connections: defaultdict[str, int] = defaultdict(int)
+        self._closing_sessions: set[str] = set()
 
     # --- 세션 관리 ---
 
     def create_session(self, title: str, chat_profile_id: str, user_persona_id: str) -> ChatSessionRow:
-        """새 채팅 세션과 기본 SceneState를 원자적으로 생성한다."""
+        """새 세션, SceneState와 selected character state를 원자적으로 생성한다."""
+        cp = self._repos.chat_profiles.get_by_id(chat_profile_id)
+        if cp is None:
+            raise ValueError("ChatProfile을 찾을 수 없습니다.")
+        user_persona = self._repos.user_personas.get_by_id(user_persona_id)
+        if user_persona is None or not user_persona.enabled:
+            raise ValueError("활성 UserPersona를 찾을 수 없습니다.")
         now = datetime.now(timezone.utc).isoformat()
         row = ChatSessionRow(
             id=new_id("cs_"), title=title, chat_profile_id=chat_profile_id,
@@ -78,7 +85,25 @@ class ChatService:
             created_at=now, updated_at=now,
         )
         scene = SceneState(session_id=row.id, updated_at_iso=now)
-        return self._repos.chat_sessions.create_with_scene(row, scene)
+        engine = self._dse or DynamicStateEngine()
+        dynamic_states = []
+        from chitchat.domain.vibesmith_persona import RelationshipState
+        for persona_id in json.loads(cp.ai_persona_ids_json):
+            persona = self._repos.ai_personas.get_by_id(persona_id)
+            if persona is None or not persona.enabled:
+                raise ValueError(f"활성 AIPersona를 찾을 수 없습니다: {persona_id}")
+            initial_relationship = RelationshipState()
+            try:
+                source = json.loads(persona.source_persona_json or "{}")
+                raw_relationship = source.get("social_model", {}).get("relationship_state")
+                if isinstance(raw_relationship, dict):
+                    initial_relationship = RelationshipState.model_validate(raw_relationship)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise ValueError(f"AIPersona source 관계 상태가 유효하지 않습니다: {persona_id}") from exc
+            dynamic_states.append(engine.create_initial_state(
+                persona_id, row.id, initial_relationship,
+            ))
+        return self._repos.chat_sessions.create_with_scene(row, scene, dynamic_states)
 
     def get_session(self, id_: str) -> ChatSessionRow | None:
         return self._repos.chat_sessions.get_by_id(id_)
@@ -126,6 +151,33 @@ class ChatService:
             self._session_frame_limiters.pop(session_id, None)
             self._session_pending_turns.pop(session_id, None)
         return deleted
+
+    async def close_and_delete_session(self, session_id: str) -> bool:
+        """새 turn을 차단하고 session lock 안에서 graph를 삭제한다."""
+        self._closing_sessions.add(session_id)
+        try:
+            task = self._session_tasks.get(session_id)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            async with self._session_locks[session_id]:
+                return self.delete_session(session_id)
+        finally:
+            self._closing_sessions.discard(session_id)
+
+    def acquire_ws_connection(self, session_id: str, *, limit: int = 2) -> None:
+        if self._session_ws_connections[session_id] >= limit:
+            raise ValueError("세션 WebSocket connection limit을 초과했습니다.")
+        self._session_ws_connections[session_id] += 1
+
+    def release_ws_connection(self, session_id: str) -> None:
+        if self._session_ws_connections.get(session_id, 0) <= 1:
+            self._session_ws_connections.pop(session_id, None)
+        else:
+            self._session_ws_connections[session_id] -= 1
 
     def issue_ws_capability(self, session_id: str) -> str:
         """REST-authorized caller에게 session-bound 단기 runtime capability를 발급한다."""
@@ -209,13 +261,24 @@ class ChatService:
                 for b in prompt_snapshot.blocks
             ]
 
+            provider_messages: list[dict[str, str]] = []
+            provider_used = 0
+            for message in prompt_snapshot.messages:
+                encoded = message.content.encode("utf-8")
+                remaining = 64 * 1024 - provider_used
+                if remaining <= 0:
+                    break
+                content = encoded[: min(16 * 1024, remaining)].decode("utf-8", errors="ignore")
+                provider_messages.append({"role": message.role, "content": content})
+                provider_used += len(content.encode("utf-8"))
             snapshot = {
                 "chat_profile_id": chat_profile_id,
                 "user_persona_id": user_persona_id,
                 "model_profile_id": model_profile_id,
                 "prompt_order": prompt_order,
                 "blocks": [
-                    {"kind": b.kind, "token_estimate": b.token_estimate, "source_id": b.source_id}
+                    {"kind": b.kind, "token_estimate": b.token_estimate,
+                     "source_id": b.source_id, "source_category": b.source_category}
                     for b in prompt_snapshot.blocks
                 ],
                 "matched_lore_entry_ids": matched_lore_ids,
@@ -226,6 +289,8 @@ class ChatService:
                 "history_count": prompt_snapshot.history_count,
                 "truncated_count": prompt_snapshot.truncated_count,
                 "usage": usage,
+                "provider_messages": provider_messages,
+                "provider_payload_bytes": provider_used,
                 "created_at_iso": now,
             }
             snapshot_json = json.dumps(snapshot, ensure_ascii=False)
@@ -246,6 +311,37 @@ class ChatService:
             token_estimate=estimate_tokens(content), created_at=now,
         )
         return self._repos.chat_messages.insert(row)
+
+    def build_prompt_preview(self, session_id: str, content: str) -> AssembledPrompt:
+        """DB write/Provider 호출 없이 현재 입력의 bounded prompt를 조립한다."""
+        if not content.strip() or len(content.encode("utf-8")) > 32 * 1024:
+            raise ValueError("사용자 메시지는 비어 있지 않은 UTF-8 32 KiB 이하여야 합니다.")
+        session = self._repos.chat_sessions.get_by_id(session_id)
+        if session is None:
+            raise ValueError("세션을 찾을 수 없습니다.")
+        cp = self._repos.chat_profiles.get_by_id(session.chat_profile_id)
+        if cp is None:
+            raise ValueError("ChatProfile을 찾을 수 없습니다.")
+        mp = self._repos.model_profiles.get_by_id(cp.model_profile_id)
+        if mp is None:
+            raise ValueError("ModelProfile을 찾을 수 없습니다.")
+        capability = self._repos.model_cache.get_by_provider_model(
+            mp.provider_profile_id, mp.model_id,
+        )
+        if capability is None:
+            raise ValueError("모델 capability cache가 없습니다.")
+        settings = json.loads(mp.settings_json)
+        rows = self._repos.chat_messages.get_recent_by_session(session_id, limit=64)
+        return self._prompt_svc.build_prompt(
+            chat_profile_id=session.chat_profile_id,
+            user_persona_id=session.user_persona_id,
+            history_messages=[(row.role, row.content) for row in rows],
+            current_input=content,
+            context_budget=capability.context_window_tokens or 8192,
+            max_output_tokens=settings.get("max_output_tokens", 1024),
+            history_message_ids=[row.id for row in rows],
+            session_id=session_id,
+        )
 
     # --- 스트리밍 ---
 
@@ -272,10 +368,16 @@ class ChatService:
         on_error: OnErrorCallback,
     ) -> None:
         """frame acceptance 이후 user save부터 post-turn까지 인과 순서로 직렬화한다."""
+        if session_id in self._closing_sessions:
+            on_error("세션이 종료 중입니다.")
+            return
         if self._session_pending_turns[session_id] >= 2:
             on_error("세션의 대기 중인 턴이 가득 찼습니다. 현재 응답 후 다시 시도하세요.")
             return
         self._session_pending_turns[session_id] += 1
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._session_tasks[session_id] = current_task
         try:
             async with self._session_locks[session_id]:
                 user_message = self.save_user_message(session_id, content)
@@ -284,6 +386,8 @@ class ChatService:
                 )
         finally:
             self._session_pending_turns[session_id] -= 1
+            if self._session_tasks.get(session_id) is current_task:
+                self._session_tasks.pop(session_id, None)
 
     async def _start_stream_unlocked(
         self,
@@ -302,7 +406,7 @@ class ChatService:
         """
         session = self._repos.chat_sessions.get_by_id(session_id)
         if not session:
-            on_error(f"세션을 찾을 수 없습니다: {session_id}")
+            on_error("세션을 찾을 수 없습니다.")
             return
 
         try:
@@ -332,7 +436,6 @@ class ChatService:
             if prov.provider_kind != "lm_studio" and prov.secret_ref:
                 api_key = self._key_store.get_key(prov.id, prov.provider_kind)
                 if api_key is None:
-                    from chitchat.secrets.key_store import KeyStoreError
                     raise KeyStoreError(
                         "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
                         "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
@@ -353,7 +456,12 @@ class ChatService:
 
             # 프롬프트 조립
             settings = json.loads(mp.settings_json)
-            context_budget = settings.get("context_window_tokens", 8192)
+            capability = self._repos.model_cache.get_by_provider_model(
+                mp.provider_profile_id, mp.model_id,
+            )
+            if capability is None:
+                raise ValueError("모델 capability cache가 없습니다.")
+            context_budget = capability.context_window_tokens or 8192
             max_output = settings.get("max_output_tokens", 2048)
 
             assembled = self._prompt_svc.build_prompt(
@@ -389,20 +497,24 @@ class ChatService:
             last_usage: dict[str, object] | None = None
 
             stream = adapter.stream_chat(profile_data, request, api_key)
-            try:
-                async for chunk in stream:
-                    full_text += chunk.delta
-                    if len(full_text.encode("utf-8")) > 2 * 1024 * 1024:
-                        raise ValueError("Provider 출력이 UTF-8 2 MiB 상한을 초과했습니다.")
-                    on_chunk(chunk.delta)
-                    if chunk.usage:
-                        last_usage = chunk.usage
-                    if chunk.finish_reason:
-                        break
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
+            async with asyncio.timeout(prov.timeout_seconds):
+                try:
+                    async for chunk in stream:
+                        full_text += chunk.delta
+                        if len(full_text.encode("utf-8")) > 2 * 1024 * 1024:
+                            raise ValueError("Provider 출력이 UTF-8 2 MiB 상한을 초과했습니다.")
+                        on_chunk(chunk.delta)
+                        if chunk.usage:
+                            last_usage = chunk.usage
+                        if chunk.finish_reason:
+                            break
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        await close()
+
+            if not full_text.strip():
+                raise ValueError("Provider 응답이 비어 있어 턴을 완료할 수 없습니다.")
 
             # 어시스턴트 메시지 저장
             # [v1.0.0] 저장된 메시지 ID를 on_finish에 전달하여 Inspector가 스냅샷을 조회할 수 있게 한다
@@ -436,13 +548,16 @@ class ChatService:
             if session:
                 self._transition(session, "stopped")
             on_error("스트리밍이 취소되었습니다.")
-        except Exception as e:
+        except Exception as exc:
             # 에러 발생 → streaming → failed
-            logger.error("스트리밍 실패: %s", e)
+            logger.error("스트리밍 실패: %s", type(exc).__name__)
             session = self._repos.chat_sessions.get_by_id(session_id)
             if session and session.status == "streaming":
                 self._transition(session, "failed")
-            on_error(str(e))
+            if isinstance(exc, KeyStoreError):
+                on_error("Provider API Key 설정을 확인해주세요.")
+            else:
+                on_error("AI 스트리밍 처리에 실패했습니다.")
 
     # [v0.1.0b0 Remediation] run_stream(), stop_stream() 삭제
     # 삭제 사유: threading 기반 스트리밍은 ui/async_bridge.py의 AsyncSignalBridge로 대체.
@@ -540,41 +655,3 @@ class ChatService:
                 logger.exception("durable failed TurnResult 보상 기록 실패")
             scene_row = self._repos.scene_states.get_by_session_id(session_id)
             return "failed", scene_row.revision if scene_row else 1
-
-    def _keyword_fallback_analysis(
-        self,
-        state: DynamicCharacterState,
-        text: str,
-    ) -> None:
-        """AI 분석 실패 시 키워드 기반으로 동적 상태를 갱신한다.
-
-        [v1.0.0] AI 판단 기반 분석의 폴백 메커니즘.
-        7개 한국어 키워드를 매칭하여 기억 형성 + 관계 변수 조정.
-        """
-        if not self._dse:
-            return
-
-        # 키워드 → 트리거 매핑
-        keyword_triggers = {
-            "약속": ("promise_kept", {"trust": 3}),
-            "고마워": ("praise", {"trust": 2, "familiarity": 1}),
-            "감사": ("praise", {"trust": 2, "familiarity": 1}),
-            "미안": ("conflict_repair", {"repair_ability": 2}),
-            "비밀": ("vulnerability", {"emotional_reliance": 3, "fear_of_rejection": -2}),
-            "처음으로": ("shared_experience", {"familiarity": 3, "willingness_to_initiate": 2}),
-            "함께": ("shared_experience", {"familiarity": 2}),
-        }
-
-        triggered = False
-        for keyword, (trigger, changes) in keyword_triggers.items():
-            if keyword in text:
-                self._dse.add_memory(
-                    state, trigger, f"대화에서 '{keyword}' 관련 상호작용 감지",
-                    emotional_impact=", ".join(f"{k}{v:+d}" for k, v in changes.items()),
-                )
-                self._dse.update_relationship(state, changes)
-                logger.debug("키워드 폴백 트리거: %s → %s", keyword, trigger)
-                triggered = True
-
-        if not triggered:
-            logger.debug("키워드 폴백: 트리거 없음")

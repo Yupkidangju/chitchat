@@ -4,13 +4,13 @@
 // 언어 설정, 표시 설정 (테마, 폰트 크기), 일반 설정 (스트리밍, 기본 Provider),
 // 데이터 관리 (앱 경로 표시, 설정 초기화) 섹션으로 구성된다.
 
-import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { apiGet, apiPost, apiPut, apiDelete, showToast } from '../api.js';
 
 /**
  * 설정 페이지를 렌더링한다.
  * @param {HTMLElement} container
  */
-export async function renderSettings(container) {
+export async function renderSettings(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <h2 class="card-title">⚡ 설정</h2>
@@ -25,20 +25,17 @@ export async function renderSettings(container) {
   let providers = [];
   try {
     [settings, providers] = await Promise.all([
-      apiGet('/settings'),
-      apiGet('/providers'),
+      apiGet('/settings', { signal }),
+      apiGet('/providers', { signal }),
     ]);
   } catch (err) {
+    if (err.name === 'AbortError') return;
     showToast(`설정 로드 실패: ${err.message}`, 'error', 5000);
     document.getElementById('settings-content').innerHTML =
       '<p class="session-empty">설정을 불러올 수 없습니다</p>';
     return;
   }
-
-  // Provider 옵션 목록 생성
-  const providerOptions = providers.map(p =>
-    `<option value="${p.id}" ${settings.default_provider_id === p.id ? 'selected' : ''}>${escapeHtml(p.name)} (${p.provider_kind})</option>`
-  ).join('');
+  if (signal?.aborted) return;
 
   const contentEl = document.getElementById('settings-content');
   contentEl.innerHTML = `
@@ -101,7 +98,6 @@ export async function renderSettings(container) {
         <label>기본 Provider</label>
         <select id="set-default-provider" class="input">
           <option value="">선택 안 함</option>
-          ${providerOptions}
         </select>
       </div>
     </div>
@@ -117,7 +113,7 @@ export async function renderSettings(container) {
       <h3 class="settings-section-title">🗂️ 데이터 관리</h3>
       <div class="form-group">
         <label>앱 데이터 경로</label>
-        <input type="text" class="input" value="${escapeHtml(settings.app_data_dir)}" readonly
+        <input type="text" id="settings-app-data-dir" class="input" readonly
           style="background: var(--bg-secondary); cursor: default; font-family: var(--font-mono); font-size: 0.8rem;">
       </div>
       <div style="margin-top: 0.75rem;">
@@ -128,6 +124,14 @@ export async function renderSettings(container) {
       </div>
     </div>
   `;
+  const providerSelect = document.getElementById('set-default-provider');
+  for (const provider of providers) {
+    const option = document.createElement('option'); option.value = provider.id;
+    option.textContent = `${provider.name} (${provider.provider_kind})`;
+    option.selected = settings.default_provider_id === provider.id;
+    providerSelect.appendChild(option);
+  }
+  document.getElementById('settings-app-data-dir').value = settings.app_data_dir;
 
   // 저장 버튼 이벤트
   document.getElementById('btn-save-settings').addEventListener('click', async () => {
@@ -140,6 +144,7 @@ export async function renderSettings(container) {
         streaming_enabled: document.getElementById('set-streaming').value === 'true',
         default_provider_id: document.getElementById('set-default-provider').value,
       });
+      if (signal?.aborted) return;
 
       // [v1.0.0] 폰트 크기 + 테마 즉시 적용
       applyFontSize(document.getElementById('set-font-size').value);
@@ -151,6 +156,7 @@ export async function renderSettings(container) {
         if (statusEl) statusEl.textContent = '';
       }, 2000);
     } catch (err) {
+      if (signal?.aborted || err.name === 'AbortError') return;
       showToast(`저장 실패: ${err.message}`, 'error', 5000);
     }
   });
@@ -160,13 +166,15 @@ export async function renderSettings(container) {
     if (!confirm('모든 설정을 기본값으로 초기화하시겠습니까?')) return;
     try {
       await apiPost('/settings/reset', {});
+      if (signal?.aborted) return;
       // 폰트 크기 + 테마 기본값 적용
       applyFontSize('medium');
       // [v1.1.3] 기본 테마 light로 변경 (designs.md 준수)
       applyTheme('light');
       // 페이지 새로고침하여 설정 반영
-      await renderSettings(container);
+      await renderSettings(container, { signal });
     } catch (err) {
+      if (signal?.aborted || err.name === 'AbortError') return;
       showToast(`초기화 실패: ${err.message}`, 'error', 5000);
     }
   });
@@ -187,7 +195,7 @@ export function applyFontSize(size) {
  */
 export function applyTheme(theme) {
   if (theme === 'light') {
-    document.documentElement.setAttribute('data-theme', 'light');
+    document.documentElement.dataset.theme = 'light';
   } else {
     document.documentElement.removeAttribute('data-theme');
   }

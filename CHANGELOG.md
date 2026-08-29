@@ -11,6 +11,18 @@
 
 ### 변경됨
 
+- **Independent Turn 7 durable mutation remediation**: UserPersona create/update/delete와 Settings save/reset을 navigation 취소와 분리하고 stale UI/toast completion을 차단했다. delayed mutation 5/5 durable outcome, primary rapid 10/10, normal 1/2/10, fresh locked 368-test/package evidence를 기록했으며 Turn 8 독립 재감사 전까지 HOLD다.
+
+- **Independent Turn 6 rapid-navigation remediation**: router generation, abortable REST helper와 10개 renderer의 primary await stale guard를 구현했다. 500ms response/10ms away-navigation 10/10 및 normal 1/2/10 packaged Chrome, fresh locked 365-test evidence를 기록했으며 Turn 7 독립 재감사 전까지 HOLD다.
+
+- **Independent Turn 5 residual remediation**: operation-specific Scene causality, 2,000자/227-operation evidence capacity, unrelated span canon 불변, route-scoped AbortController와 10개 SPA page 1/2/10회 왕복 fixture를 구현했다. fresh locked 361-test/package/Chrome coder evidence를 기록했으며 Turn 6 독립 재감사 전까지 HOLD다.
+
+- **Independent Turn 4 residual remediation**: Persona dynamic-map limit±1, typed Scene mutation provenance, stable reference 422/WebSocket error, controller-owned dialog close focus와 whole-frontend DOM property attribute boundary를 구현했다. fresh locked 323-test/package/Chrome coder evidence를 기록했으며 Turn 5 독립 재감사 전까지 HOLD다.
+
+- **Independent Turn 3 residual remediation**: nested Persona validation, active bounded Vibe context, atomic model cache, cleanup deadline/monitored sender, symmetric grounding, shared failure attribution, compact recovery/dialog accessibility, property-only DOM controls와 fresh hash-locked gate를 구현했다. Turn 4 독립 재감사 대기 상태다.
+
+- **Multi-audit Turn 2 remediation**: strict Vibe draft/승인, capability/reference validation, atomic category-aware batch, closed Provider/WebSocket completion, grounded state mutation, restartable migration, coordinator delete, all-character accessible Inspector와 hash-locked build를 구현했다. 독립 판정은 새 numbered audit turn 대기 상태다.
+
 - **v1.2 감사 remediation 계약 동결**: AIPersona canonical ID, bounded Scene/Dynamic continuity, strict PromptOrder, total context budget, single-writer/CAS, durable failure, migration/delete 정책을 `spec.md` §19.2와 DD-32에 확정했다.
 - **v1.2 완료 주장 재검증**: 기존 완료 주장을 감사 중 일시 철회한 뒤 FIN-F001~FIN-F022를 `docs/audit/audit_report_5.md`에서 모두 Verified로 재판정했다.
 - **Turn 6 HOLD 재개방**: `docs/audit/audit_report_6.md`가 valid reorder, legacy blob identity, cancel durability, multi-connection causality, analyzer size, DOM attribute, history pagination 결함을 재현하여 Turn 5 PASS를 최신 판정에서 철회했다.

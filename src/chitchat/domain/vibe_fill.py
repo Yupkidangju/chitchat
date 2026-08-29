@@ -2,8 +2,7 @@
 # [v1.0.0] Vibe Fill 프롬프트 템플릿 및 응답 파싱
 #
 # [v0.2.0 → v1.0.0 변경사항]
-# - Phase 1: 14필드 정적 AI Persona 생성 → VibeSmith 9섹션 동적 페르소나 생성으로 전면 교체
-# - 삭제 사유: 14필드 플랫 구조에서 9섹션 동적 구조(VibeSmith)로 페르소나 아키텍처 전환
+# - Phase 1: legacy flat/9-section 표현 → versioned 10-section strict draft로 전환
 # - 삭제 버전: v1.0.0
 # - Phase 2 (로어북), Phase 3 (월드북)은 기존 로직 유지
 #
@@ -28,9 +27,163 @@ OUTPUT_LANGUAGE_NAMES: dict[str, str] = {
 
 # 기본 출력 언어
 DEFAULT_OUTPUT_LANGUAGE = "ko"
+MAX_VIBE_JSON_BYTES = 256 * 1024
+MAX_GENERATED_ENTRIES = 10
+MAX_ENTRY_CONTENT_BYTES = 16 * 1024
+MAX_ENTRY_KEYS = 16
+MAX_ENTRY_KEY_CHARS = 80
+MAX_PERSONA_FIELD_CHARS = 2_000
+MAX_PERSONA_LIST_ITEMS = 32
+MAX_PERSONA_MAP_ITEMS = 32
+
+
+def _bounded_string(value: object, path: str) -> str:
+    if not isinstance(value, str) or len(value) > MAX_PERSONA_FIELD_CHARS:
+        raise ValueError(f"{path}는 {MAX_PERSONA_FIELD_CHARS}자 이하 문자열이어야 합니다.")
+    return value
+
+
+def _bounded_string_list(value: object, path: str) -> list[str]:
+    if not isinstance(value, list) or len(value) > MAX_PERSONA_LIST_ITEMS:
+        raise ValueError(f"{path}는 최대 {MAX_PERSONA_LIST_ITEMS}개 문자열 배열이어야 합니다.")
+    return [_bounded_string(item, f"{path}[]") for item in value]
+
+
+def _bounded_map_key(value: object, path: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > MAX_PERSONA_FIELD_CHARS:
+        raise ValueError(
+            f"{path}는 1~{MAX_PERSONA_FIELD_CHARS}자 문자열이어야 합니다.",
+        )
+    return value
+
+
+def _bounded_mapping(value: object, path: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or len(value) > MAX_PERSONA_MAP_ITEMS:
+        raise ValueError(f"{path}는 최대 {MAX_PERSONA_MAP_ITEMS}개 항목의 객체여야 합니다.")
+    for key in value:
+        _bounded_map_key(key, f"{path} key")
+    return value
+
+
+def _validate_known_keys(value: object, path: str, allowed: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}는 JSON 객체여야 합니다.")
+    extras = set(value) - allowed
+    if extras:
+        raise ValueError(f"{path}에 지원하지 않는 필드가 있습니다: {sorted(extras)}")
+    return value
+
+
+def _validate_persona_nested(data: dict[str, Any]) -> None:
+    summary = _validate_known_keys(data["generation_summary"], "generation_summary", {
+        "input_vibe", "interpretation", "realism_level", "core_tension",
+    })
+    for key, value in summary.items():
+        _bounded_string(value, f"generation_summary.{key}")
+
+    fixed_shapes = {
+        "identity": {"name", "age", "gender", "birthday", "cultural_context", "current_location", "occupation", "education"},
+        "appearance": {"height", "build", "face_impression", "hair", "eyes", "clothing_style", "notable_details", "usual_posture", "voice"},
+        "living": {"housing", "financial_situation", "family_structure", "daily_routine", "frequent_places", "important_possessions", "current_life_problem", "recent_life_change"},
+        "skills": {"main_skills", "secondary_skills", "hobbies", "private_interests", "weak_areas", "things_avoided"},
+    }
+    fixed_canon = _validate_known_keys(data["fixed_canon"], "fixed_canon", set(fixed_shapes))
+    for section, allowed in fixed_shapes.items():
+        values = _validate_known_keys(fixed_canon.get(section), f"fixed_canon.{section}", allowed)
+        for key, value in values.items():
+            _bounded_string(value, f"fixed_canon.{section}.{key}")
+
+    core = _validate_known_keys(data["core_dynamic"], "core_dynamic", {
+        "core_wants", "core_needs", "core_fears", "core_tension", "self_concept",
+        "self_lie", "hidden_truth",
+    })
+    for key in ("core_wants", "core_needs", "core_fears"):
+        if key in core: _bounded_string_list(core[key], f"core_dynamic.{key}")
+    for key in ("core_tension", "self_lie", "hidden_truth"):
+        if key in core: _bounded_string(core[key], f"core_dynamic.{key}")
+    if "self_concept" in core:
+        concept = _validate_known_keys(core["self_concept"], "core_dynamic.self_concept", {"i_am", "i_am_not"})
+        for key, value in concept.items(): _bounded_string(value, f"core_dynamic.self_concept.{key}")
+
+    behavior_keys = {
+        "when_uncertain", "when_praised", "when_criticized", "when_ignored",
+        "when_user_is_kind", "when_user_is_too_direct", "when_asked_personal",
+        "when_talking_hobbies", "when_feeling_safe", "when_overwhelmed",
+        "when_relationship_improves", "when_trust_damaged",
+    }
+    behavior = _validate_known_keys(data["behavior_rules"], "behavior_rules", behavior_keys)
+    for key, value in behavior.items(): _bounded_string(value, f"behavior_rules.{key}")
+
+    social = _validate_known_keys(data["social_model"], "social_model", {
+        "general_style", "user_represents", "wants_from_user", "fears_from_user",
+        "hides_from_user", "tests_user", "trust_builders", "trust_breakers",
+        "relationship_state",
+    })
+    for key, value in social.items():
+        if key in {"general_style", "relationship_state"}: continue
+        _bounded_string(value, f"social_model.{key}")
+    if "general_style" in social:
+        style = _validate_known_keys(social["general_style"], "social_model.general_style", {"strangers", "friends", "authority"})
+        for key, value in style.items(): _bounded_string(value, f"social_model.general_style.{key}")
+    if "relationship_state" in social:
+        relationship = _validate_known_keys(social["relationship_state"], "social_model.relationship_state", {
+            "trust", "familiarity", "emotional_reliance", "comfort_with_silence",
+            "willingness_to_initiate", "fear_of_rejection", "boundary_sensitivity",
+            "topic_comfort", "repair_ability",
+        })
+        for key, value in relationship.items():
+            if key == "topic_comfort":
+                topics = _bounded_mapping(
+                    value, "social_model.relationship_state.topic_comfort",
+                )
+                for topic, score in topics.items():
+                    if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= 100:
+                        raise ValueError(f"topic_comfort.{topic}는 0~100 정수여야 합니다.")
+            elif not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 100:
+                raise ValueError(f"social_model.relationship_state.{key}는 0~100 정수여야 합니다.")
+
+    habits = _validate_known_keys(data["habits"], "habits", {"speech", "body_language", "everyday"})
+    habit_keys = {
+        "speech": {"rhythm", "common_phrases", "verbal_tics", "when_embarrassed", "when_defensive", "when_hiding_happiness"},
+        "body_language": {"nervous_habits", "comfort_habits", "avoidance_habits", "signs_of_trust", "signs_of_discomfort", "signs_of_hidden_happiness", "signs_of_attachment"},
+        "everyday": {"mundane_inconvenience", "small_comfort_ritual", "private_preference", "social_blind_spot", "better_than_admitted", "worse_than_believed", "favorite_object", "least_favorite_task"},
+    }
+    for group, values in habits.items():
+        values = _validate_known_keys(values, f"habits.{group}", habit_keys[group])
+        for key, value in values.items():
+            if group == "speech" and key == "common_phrases": _bounded_string_list(value, "habits.speech.common_phrases")
+            else: _bounded_string(value, f"habits.{group}.{key}")
+
+    emotional = _validate_known_keys(data["emotional_dynamics"], "emotional_dynamics", {
+        "default_baseline", "escalation", "recovery", "trust_growth", "trust_damage",
+    })
+    if "default_baseline" in emotional: _bounded_string(emotional["default_baseline"], "emotional_dynamics.default_baseline")
+    for phase in ("escalation", "recovery", "trust_growth", "trust_damage"):
+        if phase in emotional:
+            values = _validate_known_keys(emotional[phase], f"emotional_dynamics.{phase}", {"trigger", "interpretation", "feeling", "behavior", "consequence"})
+            for key, value in values.items(): _bounded_string(value, f"emotional_dynamics.{phase}.{key}")
+
+    memory = _validate_known_keys(data["memory_policy"], "memory_policy", {"store_triggers", "effect_mappings", "retrieval_priorities"})
+    for key in ("store_triggers", "retrieval_priorities"):
+        if key in memory: _bounded_string_list(memory[key], f"memory_policy.{key}")
+    if "effect_mappings" in memory:
+        mappings = _bounded_mapping(memory["effect_mappings"], "memory_policy.effect_mappings")
+        for key, value in mappings.items(): _bounded_string(value, f"memory_policy.effect_mappings.{key}")
+
+    response = _validate_known_keys(data["response_rules"], "response_rules", {"pre_inference_checks", "behavior_rules"})
+    for key, value in response.items(): _bounded_string_list(value, f"response_rules.{key}")
+
+    coherence = _validate_known_keys(data["coherence_report"], "coherence_report", {
+        "checked_areas", "detected_contradictions", "repairs_applied", "productive_tensions", "final_notes",
+    })
+    for key, value in coherence.items():
+        if key == "checked_areas":
+            areas = _bounded_mapping(value, "coherence_report.checked_areas")
+            for area, status in areas.items(): _bounded_string(status, f"checked_areas.{area}")
+        else: _bounded_string_list(value, f"coherence_report.{key}")
 
 # ============================================================
-# Phase 1: VibeSmith 9섹션 동적 페르소나 생성 (v1.0.0)
+# Phase 1: VibeSmith v1 strict 10-section Persona draft
 # ============================================================
 
 # VibeSmith 스타일 페르소나 생성 시스템 프롬프트
@@ -58,6 +211,7 @@ VIBESMITH_SYSTEM_PROMPT = """\
 반드시 아래 JSON 형식으로만 응답하세요. 설명, 마크다운, 코드 블록 감싸기 없이 순수 JSON만 출력합니다.
 
 {{
+  "schema_version": "1.0",
   "generation_summary": {{
     "input_vibe": "사용자 입력 원문",
     "interpretation": "AI가 해석한 캐릭터 설명",
@@ -165,7 +319,7 @@ VIBESMITH_SYSTEM_PROMPT = """\
 class VibeFillResult:
     """Vibe Fill LLM 응답 파싱 결과.
 
-    [v1.0.0] 9섹션 PersonaCard JSON을 담는다.
+    strict Persona v1 JSON draft를 담는다.
     success=True이면 persona_data에 전체 JSON dict가 채워져 있다.
     success=False이면 error에 실패 사유가 기록된다.
     """
@@ -207,10 +361,9 @@ def _extract_json(raw_text: str) -> str:
 
 
 def parse_vibe_response(raw_text: str) -> VibeFillResult:
-    """LLM 응답에서 VibeSmith 9섹션 JSON을 추출하고 파싱한다.
+    """LLM 응답에서 VibeSmith v1 10-section JSON을 추출하고 파싱한다.
 
-    [v1.0.0] 기존 14필드 파서에서 9섹션 JSON 파서로 교체.
-    필수 섹션: generation_summary, fixed_canon.
+    schema metadata와 모든 content section을 fail-closed 검증한다.
     """
     result = VibeFillResult(success=False, raw_response=raw_text)
 
@@ -227,18 +380,62 @@ def parse_vibe_response(raw_text: str) -> VibeFillResult:
         result.error = "응답이 JSON 객체가 아닙니다."
         return result
 
-    # 필수 섹션 검증
-    required_sections = ["generation_summary", "fixed_canon"]
+    if len(json_str.encode("utf-8")) > MAX_VIBE_JSON_BYTES:
+        result.error = "Persona JSON은 UTF-8 256 KiB를 초과할 수 없습니다."
+        return result
+
+    required_sections = [
+        "generation_summary", "fixed_canon", "core_dynamic", "social_model",
+        "behavior_rules", "habits", "emotional_dynamics", "memory_policy",
+        "response_rules", "coherence_report",
+    ]
     missing = [s for s in required_sections if s not in data]
     if missing:
         result.error = f"필수 섹션 누락: {', '.join(missing)}"
         result.persona_data = data
         return result
+    if set(data) != {"schema_version", *required_sections}:
+        result.error = "Persona top-level 필드가 strict v1 schema와 일치하지 않습니다."
+        result.persona_data = data
+        return result
+    if data.get("schema_version") != "1.0":
+        result.error = "지원하는 schema_version은 '1.0'입니다."
+        result.persona_data = data
+        return result
 
-    # fixed_canon.identity.name 검증
-    identity = data.get("fixed_canon", {}).get("identity", {})
-    if not identity.get("name"):
+    if any(not isinstance(data.get(section), dict) for section in required_sections):
+        result.error = "Persona의 모든 content section은 JSON 객체여야 합니다."
+        result.persona_data = data
+        return result
+
+    summary = data["generation_summary"]
+    required_summary = {"input_vibe", "interpretation", "realism_level", "core_tension"}
+    if not required_summary.issubset(summary):
+        result.error = "generation_summary 필수 필드가 누락되었습니다."
+        result.persona_data = data
+        return result
+    if summary.get("realism_level") not in {
+        "grounded", "stylized", "dramatic", "fantasy", "surreal",
+    }:
+        result.error = "realism_level 값이 유효하지 않습니다."
+        result.persona_data = data
+        return result
+
+    fixed_canon = data["fixed_canon"]
+    required_fixed = {"identity", "appearance", "living", "skills"}
+    if not required_fixed.issubset(fixed_canon):
+        result.error = "fixed_canon 필수 하위 섹션이 누락되었습니다."
+        result.persona_data = data
+        return result
+    identity = fixed_canon.get("identity")
+    if not isinstance(identity, dict) or not str(identity.get("name", "")).strip():
         result.error = "캐릭터 이름(fixed_canon.identity.name)이 누락되었습니다."
+        result.persona_data = data
+        return result
+    try:
+        _validate_persona_nested(data)
+    except ValueError as exc:
+        result.error = str(exc)
         result.persona_data = data
         return result
 
@@ -391,60 +588,76 @@ def parse_lore_response(raw_text: str) -> LoreFillResult:
         logger.warning("Lore Fill JSON 파싱 실패: %s", e)
         return result
 
-    # 단일 객체가 오면 배열로 감싸기
-    if isinstance(data, dict):
-        data = [data]
-
     if not isinstance(data, list):
         result.error = "응답이 JSON 배열이 아닙니다."
         return result
 
-    if not data:
-        result.error = "빈 배열이 반환되었습니다."
+    if not 1 <= len(data) <= MAX_GENERATED_ENTRIES:
+        result.error = "엔트리는 1~10개여야 합니다."
         return result
 
-    # 각 엔트리 검증 및 정규화
     valid_entries: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    seen_keys: set[str] = set()
     for i, item in enumerate(data):
         if not isinstance(item, dict):
-            logger.warning("Lore Fill 엔트리 #%d: dict가 아님, 스킵", i)
-            continue
+            result.error = f"Lore 엔트리 #{i + 1}은 JSON 객체여야 합니다."
+            return result
+        if set(item) != set(LORE_ENTRY_KEYS):
+            result.error = f"Lore 엔트리 #{i + 1} 필드가 정확하지 않습니다."
+            return result
 
-        title = str(item.get("title", "")).strip()
-        if not title:
-            logger.warning("Lore Fill 엔트리 #%d: title 누락, 스킵", i)
-            continue
+        if not isinstance(item.get("title"), str):
+            result.error = f"Lore 엔트리 #{i + 1} title은 문자열이어야 합니다."
+            return result
+        title = item["title"].strip()
+        normalized_title = title.casefold()
+        if not 1 <= len(title) <= 120 or normalized_title in seen_titles:
+            result.error = f"Lore 엔트리 #{i + 1} title이 비었거나 중복/초과입니다."
+            return result
+        seen_titles.add(normalized_title)
 
-        # activation_keys 정규화 — 문자열 배열이어야 함
         raw_keys = item.get("activation_keys", [])
-        if isinstance(raw_keys, str):
-            # 쉼표 구분 문자열을 리스트로 변환
-            keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
-        elif isinstance(raw_keys, list):
-            keys = [str(k).strip() for k in raw_keys if k]
-        else:
-            keys = [title]  # 키가 없으면 제목을 키로 사용
+        if not isinstance(raw_keys, list) or not 2 <= len(raw_keys) <= MAX_ENTRY_KEYS:
+            result.error = f"Lore 엔트리 #{i + 1} activation_keys는 2~16개여야 합니다."
+            return result
+        keys: list[str] = []
+        local_keys: set[str] = set()
+        for raw_key in raw_keys:
+            if not isinstance(raw_key, str):
+                result.error = f"Lore 엔트리 #{i + 1} activation key는 문자열이어야 합니다."
+                return result
+            key = raw_key.strip()
+            normalized_key = key.casefold()
+            if (
+                not 1 <= len(key) <= MAX_ENTRY_KEY_CHARS
+                or normalized_key in local_keys
+                or normalized_key in seen_keys
+            ):
+                result.error = f"Lore 엔트리 #{i + 1} activation key가 비었거나 중복/초과입니다."
+                return result
+            keys.append(key)
+            local_keys.add(normalized_key)
+        seen_keys.update(local_keys)
 
-        if not keys:
-            keys = [title]
+        if not isinstance(item.get("content"), str):
+            result.error = f"Lore 엔트리 #{i + 1} content는 문자열이어야 합니다."
+            return result
+        content = item["content"].strip()
+        if not content or len(content.encode("utf-8")) > MAX_ENTRY_CONTENT_BYTES:
+            result.error = f"Lore 엔트리 #{i + 1} content가 비었거나 16 KiB를 초과합니다."
+            return result
 
-        content = str(item.get("content", "")).strip()
-        if not content:
-            logger.warning("Lore Fill 엔트리 #%d '%s': content 누락, 스킵", i, title)
-            continue
-
-        # priority 정규화 — 정수여야 하며 0~1000 범위
-        raw_priority = item.get("priority", 100)
-        try:
-            priority = max(0, min(1000, int(raw_priority)))
-        except (ValueError, TypeError):
-            priority = 100
+        raw_priority = item.get("priority")
+        if isinstance(raw_priority, bool) or not isinstance(raw_priority, int) or not 0 <= raw_priority <= 1000:
+            result.error = f"Lore 엔트리 #{i + 1} priority가 유효하지 않습니다."
+            return result
 
         valid_entries.append({
             "title": title,
             "activation_keys": keys,
             "content": content,
-            "priority": priority,
+            "priority": raw_priority,
         })
 
     if not valid_entries:
@@ -656,7 +869,11 @@ def build_world_prompt(
     return "\n".join(parts)
 
 
-def parse_world_response(raw_text: str) -> WorldFillResult:
+def parse_world_response(
+    raw_text: str,
+    *,
+    allowed_categories: set[str] | None = None,
+) -> WorldFillResult:
     """LLM 응답에서 세계관 엔트리 JSON 배열을 추출하고 파싱한다.
 
     parse_lore_response와 유사하지만, category 필드를 추가로 검증한다.
@@ -678,64 +895,63 @@ def parse_world_response(raw_text: str) -> WorldFillResult:
         logger.warning("World Fill JSON 파싱 실패: %s", e)
         return result
 
-    # 단일 객체 → 배열 감싸기
-    if isinstance(data, dict):
-        data = [data]
-
     if not isinstance(data, list):
         result.error = "응답이 JSON 배열이 아닙니다."
         return result
 
-    if not data:
-        result.error = "빈 배열이 반환되었습니다."
+    if not 1 <= len(data) <= MAX_GENERATED_ENTRIES:
+        result.error = "엔트리는 1~10개여야 합니다."
         return result
 
-    # 각 엔트리 검증 및 정규화
     valid_entries: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
     for i, item in enumerate(data):
         if not isinstance(item, dict):
-            logger.warning("World Fill 엔트리 #%d: dict가 아님, 스킵", i)
-            continue
+            result.error = f"World 엔트리 #{i + 1}은 JSON 객체여야 합니다."
+            return result
+        if set(item) != {"title", "category", "content", "priority"}:
+            result.error = f"World 엔트리 #{i + 1} 필드가 정확하지 않습니다."
+            return result
 
-        title = str(item.get("title", "")).strip()
-        if not title:
-            logger.warning("World Fill 엔트리 #%d: title 누락, 스킵", i)
-            continue
+        if not isinstance(item.get("title"), str):
+            result.error = f"World 엔트리 #{i + 1} title은 문자열이어야 합니다."
+            return result
+        title = item["title"].strip()
+        normalized_title = title.casefold()
+        if not 1 <= len(title) <= 120 or normalized_title in seen_titles:
+            result.error = f"World 엔트리 #{i + 1} title이 비었거나 중복/초과입니다."
+            return result
+        seen_titles.add(normalized_title)
 
-        content = str(item.get("content", "")).strip()
-        if not content:
-            logger.warning("World Fill 엔트리 #%d '%s': content 누락, 스킵", i, title)
-            continue
+        if not isinstance(item.get("content"), str):
+            result.error = f"World 엔트리 #{i + 1} content는 문자열이어야 합니다."
+            return result
+        content = item["content"].strip()
+        if not content or len(content.encode("utf-8")) > MAX_ENTRY_CONTENT_BYTES:
+            result.error = f"World 엔트리 #{i + 1} content가 비었거나 16 KiB를 초과합니다."
+            return result
 
-        # category 정규화 — 유효한 카테고리 키인지 확인
-        category = str(item.get("category", "")).strip()
+        if not isinstance(item.get("category"), str):
+            result.error = f"World 엔트리 #{i + 1} category는 문자열이어야 합니다."
+            return result
+        category = item["category"].strip()
         if category not in WORLD_CATEGORY_MAP:
-            # title에서 [카테고리] 접두사 추출 시도
-            bracket_match = re.match(r"\[(.+?)\]", title)
-            if bracket_match:
-                label = bracket_match.group(1)
-                # 라벨 → 키 역매핑
-                for cat in WORLD_CATEGORIES:
-                    if cat.label == label:
-                        category = cat.key
-                        break
-            if category not in WORLD_CATEGORY_MAP:
-                category = ""  # 알 수 없는 카테고리
+            result.error = f"World 엔트리 #{i + 1} category가 유효하지 않습니다."
+            return result
+        if allowed_categories is not None and category not in allowed_categories:
+            result.error = f"World 엔트리 #{i + 1} category가 요청 범위를 벗어났습니다."
+            return result
 
-        # priority 정규화
-        raw_priority = item.get("priority", 100)
-        try:
-            priority = max(0, min(1000, int(raw_priority)))
-        except (ValueError, TypeError):
-            # 카테고리 기본 priority 사용
-            cat_obj = WORLD_CATEGORY_MAP.get(category)
-            priority = cat_obj.default_priority if cat_obj else 100
+        raw_priority = item.get("priority")
+        if isinstance(raw_priority, bool) or not isinstance(raw_priority, int) or not 0 <= raw_priority <= 1000:
+            result.error = f"World 엔트리 #{i + 1} priority가 유효하지 않습니다."
+            return result
 
         valid_entries.append({
             "title": title,
             "category": category,
             "content": content,
-            "priority": priority,
+            "priority": raw_priority,
         })
 
     if not valid_entries:

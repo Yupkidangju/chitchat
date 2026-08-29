@@ -5,16 +5,24 @@
 
 export const API_BASE = '/api';
 
+async function apiError(res) {
+  const body = await res.json().catch(() => ({}));
+  return new Error(body?.error?.message || body?.detail || `HTTP ${res.status}`);
+}
+
 /**
  * GET 요청을 보낸다.
  * @param {string} path - API 경로 (예: '/providers')
  * @returns {Promise<any>} JSON 응답
  */
-export async function apiGet(path) {
-  const res = await fetch(`${API_BASE}${path}`);
+function fetchOptions(options = {}, defaults = {}) {
+  return options.signal ? { ...defaults, signal: options.signal } : defaults;
+}
+
+export async function apiGet(path, { signal } = {}) {
+  const res = await fetch(`${API_BASE}${path}`, fetchOptions({ signal }));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `HTTP ${res.status}`);
+    throw await apiError(res);
   }
   return res.json();
 }
@@ -25,15 +33,14 @@ export async function apiGet(path) {
  * @param {object} body - 요청 본문
  * @returns {Promise<any>} JSON 응답
  */
-export async function apiPost(path, body) {
-  const res = await fetch(`${API_BASE}${path}`, {
+export async function apiPost(path, body, { signal } = {}) {
+  const res = await fetch(`${API_BASE}${path}`, fetchOptions({ signal }, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  });
+  }));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `HTTP ${res.status}`);
+    throw await apiError(res);
   }
   return res.json();
 }
@@ -41,15 +48,14 @@ export async function apiPost(path, body) {
 /**
  * PUT 요청을 보낸다.
  */
-export async function apiPut(path, body) {
-  const res = await fetch(`${API_BASE}${path}`, {
+export async function apiPut(path, body, { signal } = {}) {
+  const res = await fetch(`${API_BASE}${path}`, fetchOptions({ signal }, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  });
+  }));
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `HTTP ${res.status}`);
+    throw await apiError(res);
   }
   return res.json();
 }
@@ -57,11 +63,12 @@ export async function apiPut(path, body) {
 /**
  * DELETE 요청을 보낸다.
  */
-export async function apiDelete(path) {
-  const res = await fetch(`${API_BASE}${path}`, { method: 'DELETE' });
+export async function apiDelete(path, { signal } = {}) {
+  const res = await fetch(
+    `${API_BASE}${path}`, fetchOptions({ signal }, { method: 'DELETE' }),
+  );
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `HTTP ${res.status}`);
+    throw await apiError(res);
   }
   return res.json();
 }

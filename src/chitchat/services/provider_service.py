@@ -217,6 +217,10 @@ class ProviderService:
         profile = _row_to_profile_data(provider)
         adapter = self._providers.get(provider.provider_kind)  # type: ignore[arg-type]
 
+        health = await adapter.validate_connection(profile, api_key)
+        if not health.ok:
+            raise ValueError("Provider 연결 테스트를 통과하지 못해 모델을 가져올 수 없습니다.")
+
         # 모델 목록 패치
         capabilities = await adapter.list_models(profile, api_key)
 
@@ -228,12 +232,10 @@ class ProviderService:
                 if cap.max_output_tokens is None:
                     cap.max_output_tokens = _LMSTUDIO_DEFAULT_OUTPUT
 
-        # 기존 캐시 삭제 후 새 데이터 저장
-        self._repos.model_cache.delete_by_provider(id_)
-
         now = datetime.now(timezone.utc).isoformat()
+        cache_rows: list[ModelCacheRow] = []
         for cap in capabilities:
-            cache_row = ModelCacheRow(
+            cache_rows.append(ModelCacheRow(
                 id=new_id("mc_"),
                 provider_profile_id=id_,
                 model_id=cap.model_id,
@@ -246,8 +248,8 @@ class ProviderService:
                 supports_json_mode=int(cap.supports_json_mode),
                 raw_json=json.dumps(cap.raw, default=str),
                 fetched_at=now,
-            )
-            self._repos.model_cache.upsert(cache_row)
+            ))
+        self._repos.model_cache.replace_for_provider(id_, cache_rows)
 
         logger.info(
             "모델 캐시 갱신 완료: %s (%s), %d개 모델",

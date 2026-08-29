@@ -23,19 +23,30 @@ export function renderMessageBubble(m) {
   const roleLabel = m.role === 'user' ? '👤 나' : '🤖 AI';
   let buttons = '';
   if (m.role === 'assistant') {
-    buttons += `<button class="btn-show-prompt" data-prompt-msg-id="${m.id}">🔍 프롬프트</button>`;
+    buttons += '<button class="btn-show-prompt">🔍 프롬프트</button>';
     // [v1.2.0] 턴 후처리 결과 조회 버튼 추가
-    buttons += `<button class="btn-show-turn-result" data-turn-msg-id="${m.id}" style="margin-left: 0.5rem;">🔍 턴 결과</button>`;
+    buttons += '<button class="btn-show-turn-result" style="margin-left: 0.5rem;">🔍 턴 결과</button>';
   }
   const truncatedNote = m.content_truncated
     ? `<div class="text-secondary" role="status">내용 일부만 표시됨 · 원문 ${Number(m.original_content_bytes).toLocaleString()} bytes</div>`
     : '';
+  const opening = m.role === 'user'
+    ? '<div class="message message-user">'
+    : '<div class="message message-assistant">';
   return `
-    <div class="message message-${m.role}" data-msg-id="${m.id}">
+    ${opening}
       <div class="message-role">${roleLabel}</div>
       <div class="message-content">${escapeHtml(m.content)}</div>
       ${truncatedNote}
       <div class="message-actions" style="margin-top: 0.3rem;">${buttons}</div>
     </div>
   `;
+}
+
+export function bindMessageBubble(element, message) {
+  element.dataset.msgId = message.id;
+  const prompt = element.querySelector('.btn-show-prompt');
+  if (prompt) prompt.dataset.promptMsgId = message.id;
+  const result = element.querySelector('.btn-show-turn-result');
+  if (result) result.dataset.turnMsgId = message.id;
 }

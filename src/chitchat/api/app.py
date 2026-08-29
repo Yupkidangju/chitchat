@@ -12,7 +12,9 @@ from pathlib import Path
 import typing
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -143,6 +145,32 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        _request: Request, _exc: RequestValidationError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"error": {"code": "VALIDATION_ERROR", "message": "요청 값이 유효하지 않습니다."}},
+        )
+
+    @app.exception_handler(HTTPException)
+    async def http_error_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+        code = {
+            404: "NOT_FOUND", 409: "CONFLICT", 413: "PAYLOAD_TOO_LARGE",
+            422: "VALIDATION_ERROR",
+        }.get(exc.status_code, "REQUEST_ERROR")
+        message = exc.detail if isinstance(exc.detail, str) else "요청을 처리할 수 없습니다."
+        return JSONResponse(status_code=exc.status_code, content={"error": {"code": code, "message": message}})
+
+    @app.exception_handler(Exception)
+    async def internal_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+        logger.error("처리되지 않은 API 오류: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=500,
+            content={"error": {"code": "INTERNAL_ERROR", "message": "내부 오류가 발생했습니다."}},
+        )
+
     # CORS 설정 (로컬 개발용)
     # [v1.1.2] 보안 결함 수정 (SEC-F001): 무인증 로컬 API의 외부 CSRF 공격 표면을 차단하기 위해 CORS 허용 Origin을 자체 로컬 Origin으로 제한함
     app.add_middleware(
@@ -154,7 +182,6 @@ def create_app() -> FastAPI:
     )
 
     from starlette.middleware.base import BaseHTTPMiddleware
-    from starlette.requests import Request
     from starlette.responses import Response
 
     class SecurityHeadersMiddleware(BaseHTTPMiddleware):

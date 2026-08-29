@@ -6,6 +6,7 @@
 // chat_session.js의 selectSession()에서 connectWebSocket()을 호출한다.
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { activateDialog, closeDialog } from '../dialog.js';
 
 import { getState, setState } from '../store.js';
 
@@ -16,6 +17,18 @@ import { enforceMessageDomLimit } from './chat_utils.js';
 // [v1.0.0] 블록 종류별 색상 매핑 — 토큰 예산 바 세그먼트에 사용
 // [v1.1.1] WebSocket 인스턴스 — 모듈 스코프 (전역 아님)
 let chatWebSocket = null;
+let websocketGeneration = 0;
+
+export function disconnectWebSocket() {
+  websocketGeneration += 1;
+  if (chatWebSocket) {
+    chatWebSocket.onmessage = null;
+    chatWebSocket.onerror = null;
+    chatWebSocket.close();
+    chatWebSocket = null;
+  }
+  _restoreSendButton();
+}
 
 const BLOCK_COLORS = {
   system_base: '#6366f1',
@@ -26,24 +39,30 @@ const BLOCK_COLORS = {
   chat_history: '#a78bfa',
   current_input: '#fb923c',
 };
+const RELATIONSHIP_COLORS = [
+  '#4ade80', '#60a5fa', '#f472b6', '#a78bfa',
+  '#fbbf24', '#f87171', '#fb923c', '#34d399',
+];
 
 /**
  * WebSocket으로 채팅 서버에 연결한다.
  * 기존 연결이 있으면 닫고 새로 연결한다.
  */
 export async function connectWebSocket(sessionId) {
-  if (chatWebSocket) {
-    chatWebSocket.close();
-  }
+  disconnectWebSocket();
+  const generation = websocketGeneration;
 
   const issued = await apiPost(`/sessions/${sessionId}/ws-capability`, {});
   const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
   const wsUrl = `${scheme}://${window.location.host}/api/ws/chat/${sessionId}`;
-  chatWebSocket = new WebSocket(wsUrl, ['chitchat', issued.capability]);
+  const socket = new WebSocket(wsUrl, ['chitchat', issued.capability]);
+  chatWebSocket = socket;
 
-  chatWebSocket.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (generation !== websocketGeneration || socket !== chatWebSocket) return;
     const data = JSON.parse(event.data);
     const messagesEl = document.getElementById('chat-messages');
+    if (!messagesEl) return;
 
     if (data.type === 'chunk') {
       // 스트리밍 청크 — AI 메시지에 추가
@@ -64,7 +83,7 @@ export async function connectWebSocket(sessionId) {
         streamingMsg.classList.remove('message-streaming');
         // [v1.0.0] done 메시지에 message_id가 포함되어 있으면 프롬프트 버튼 추가
         if (data.message_id) {
-          streamingMsg.setAttribute('data-msg-id', data.message_id);
+          streamingMsg.dataset.msgId = data.message_id;
 
           // 🔍 프롬프트 버튼
           const btn = document.createElement('button');
@@ -81,6 +100,15 @@ export async function connectWebSocket(sessionId) {
           turnBtn.textContent = '🔍 턴 결과';
           turnBtn.addEventListener('click', () => showTurnResult(data.message_id));
           streamingMsg.appendChild(turnBtn);
+
+          const status = document.createElement('span');
+          status.className = `turn-status turn-status-${String(data.turn_result_status || 'no_change')}`;
+          status.textContent = data.turn_result_status === 'applied'
+            ? '상태 적용됨'
+            : data.turn_result_status === 'failed'
+              ? '상태 분석 실패 · 응답 보존됨'
+              : '상태 변화 없음';
+          streamingMsg.appendChild(status);
 
           // 자동으로 Inspector에 최신 스냅샷 표시
           showPromptSnapshot(data.message_id);
@@ -110,8 +138,28 @@ export async function connectWebSocket(sessionId) {
     }
   };
 
-  chatWebSocket.onerror = () => {
+  socket.onopen = () => {
+    document.getElementById('btn-ws-reconnect')?.remove();
+  };
+
+  socket.onclose = () => {
+    if (generation !== websocketGeneration || socket !== chatWebSocket) return;
+    _restoreSendButton();
+    showToast('연결이 종료되었습니다. 다시 연결할 수 있습니다.', 'warning', 5000);
+    const area = document.getElementById('chat-input-area');
+    if (area && !document.getElementById('btn-ws-reconnect')) {
+      const reconnect = document.createElement('button');
+      reconnect.type = 'button'; reconnect.id = 'btn-ws-reconnect'; reconnect.className = 'btn';
+      reconnect.textContent = '다시 연결';
+      reconnect.addEventListener('click', () => connectWebSocket(sessionId));
+      area.appendChild(reconnect);
+    }
+  };
+
+  socket.onerror = () => {
+    if (generation !== websocketGeneration || socket !== chatWebSocket) return;
     console.error('WebSocket 연결 오류');
+    _restoreSendButton();
   };
 }
 
@@ -188,8 +236,11 @@ export async function refreshDynamicState() {
       return;
     }
 
-    const r = state.relationship;
-    const bars = [
+    const characters = Array.isArray(state.characters) ? state.characters : [];
+    let html = '';
+    for (const character of characters) {
+      const r = character.relationship;
+      const bars = [
       { label: '신뢰', value: r.trust, color: '#4ade80' },
       { label: '친밀도', value: r.familiarity, color: '#60a5fa' },
       { label: '감정 의존', value: r.emotional_reliance, color: '#f472b6' },
@@ -200,10 +251,12 @@ export async function refreshDynamicState() {
       { label: '회복력', value: r.repair_ability, color: '#34d399' },
     ];
 
-    let html = `
+      html += `
+      <section class="character-state">
+      <h5>${escapeHtml(String(character.character_name))}</h5>
       <div class="state-meta">
-        <span class="badge">턴 ${state.turn_count}</span>
-        <span class="badge">${escapeHtml(String(state.emotional_state))}</span>
+        <span class="badge">턴 ${character.turn_count}</span>
+        <span class="badge">${escapeHtml(String(character.emotional_state))}</span>
       </div>
       <div class="relationship-bars">
     `;
@@ -213,7 +266,7 @@ export async function refreshDynamicState() {
         <div class="rel-bar">
           <span class="rel-label">${bar.label}</span>
           <div class="rel-track">
-            <div class="rel-fill" style="width: ${bar.value}%; background: ${bar.color};"></div>
+            <div class="rel-fill"></div>
           </div>
           <span class="rel-value">${bar.value}</span>
         </div>
@@ -222,15 +275,31 @@ export async function refreshDynamicState() {
     html += '</div>';
 
     // 기억 목록
-    if (state.memories.length > 0) {
+    if (character.memories.length > 0) {
       html += '<div class="state-section"><h5>📝 기억</h5>';
-      for (const m of state.memories) {
+      for (const m of character.memories) {
         html += `<div class="memory-item"><span class="memory-trigger">[${escapeHtml(String(m.trigger))}]</span> ${escapeHtml(m.content)}</div>`;
       }
       html += '</div>';
     }
+      html += '</section>';
+    }
 
     body.innerHTML = html;
+    body.querySelectorAll('.character-state').forEach((section, characterIndex) => {
+      const character = characters[characterIndex];
+      section.ariaLabel = `${String(character.character_name)} 상태`;
+      const values = [
+        character.relationship.trust, character.relationship.familiarity,
+        character.relationship.emotional_reliance, character.relationship.comfort_with_silence,
+        character.relationship.willingness_to_initiate, character.relationship.fear_of_rejection,
+        character.relationship.boundary_sensitivity, character.relationship.repair_ability,
+      ];
+      section.querySelectorAll('.rel-fill').forEach((fill, barIndex) => {
+        fill.style.width = `${Number(values[barIndex])}%`;
+        fill.style.background = RELATIONSHIP_COLORS[barIndex];
+      });
+    });
   } catch (err) {
     showToast('동적 상태 로드 실패', 'error', 3000);
     body.innerHTML = '<p class="text-secondary">동적 상태를 불러올 수 없습니다</p>';
@@ -271,6 +340,7 @@ export async function showPromptSnapshot(messageId) {
   try {
     const snapshot = await apiGet(`/sessions/${currentSessionId}/messages/${messageId}/snapshot`);
     inspectorBody.innerHTML = renderInspectorContent(snapshot);
+    bindInspectorAttributes(inspectorBody, snapshot);
   } catch (err) {
     inspectorBody.innerHTML = `
       <div class="inspector-empty">
@@ -298,25 +368,17 @@ function renderInspectorContent(snapshot) {
   let legendHtml = '';
   if (budgetTokens > 0) {
     for (const b of blocks) {
-      const pct = Math.max(0, Math.min(100, Number(b.token_estimate) / budgetTokens * 100));
-      const color = BLOCK_COLORS[b.kind] || '#94a3b8';
-      segmentsHtml += `<div class="token-segment" style="width:${pct}%;background:${color};" title="${escapeHtml(String(b.kind))}: ${Number(b.token_estimate)}"></div>`;
+      segmentsHtml += '<div class="token-segment"></div>';
     }
     // 범례 — 고유 kind만
     const seen = new Set();
     for (const b of blocks) {
       if (!seen.has(b.kind)) {
         seen.add(b.kind);
-        const color = BLOCK_COLORS[b.kind] || '#94a3b8';
-        legendHtml += `<span class="legend-item"><span class="legend-dot" style="background:${color};"></span>${escapeHtml(String(b.kind))}</span>`;
+        legendHtml += `<span class="legend-item"><span class="legend-dot"></span>${escapeHtml(String(b.kind))}</span>`;
       }
     }
   }
-
-  // 사용률에 따른 상태 색상
-  let usageColor = 'var(--text-primary)';
-  if (usage >= 95) usageColor = 'var(--accent-danger)';
-  else if (usage >= 80) usageColor = '#f59e0b';
 
   let html = '';
 
@@ -325,7 +387,7 @@ function renderInspectorContent(snapshot) {
     <div class="token-budget-bar">
       <div class="token-budget-label">
         <span>토큰 사용</span>
-        <span style="color:${usageColor};">${totalTokens.toLocaleString()} / ${budgetTokens.toLocaleString()} (${usage}%)</span>
+        <span class="token-budget-usage">${totalTokens.toLocaleString()} / ${budgetTokens.toLocaleString()} (${usage}%)</span>
       </div>
       <div class="token-budget-track">${segmentsHtml}</div>
       <div class="token-budget-legend">${legendHtml}</div>
@@ -349,7 +411,7 @@ function renderInspectorContent(snapshot) {
     html += `<div class="inspector-section"><div class="inspector-section-title">📖 로어 매칭 (${loreIds.length}건)</div>`;
     html += '<div class="id-chip-list">';
     for (const id of loreIds) {
-      html += `<span class="id-chip lore" title="${escapeHtml(id)}">${escapeHtml(id)}</span>`;
+      html += `<span class="id-chip lore">${escapeHtml(id)}</span>`;
     }
     html += '</div></div>';
   }
@@ -359,9 +421,18 @@ function renderInspectorContent(snapshot) {
     html += `<div class="inspector-section"><div class="inspector-section-title">✂️ 잘린 히스토리 (${truncIds.length}건)</div>`;
     html += '<div class="id-chip-list">';
     for (const id of truncIds) {
-      html += `<span class="id-chip truncated" title="${escapeHtml(id)}">${escapeHtml(id)}</span>`;
+      html += `<span class="id-chip truncated">${escapeHtml(id)}</span>`;
     }
     html += '</div></div>';
+  }
+
+  const providerMessages = snapshot.provider_messages || [];
+  if (providerMessages.length > 0) {
+    html += `<div class="inspector-section"><div class="inspector-section-title">📨 실제 Provider payload (${Number(snapshot.provider_payload_bytes || 0)} bytes)</div>`;
+    for (const message of providerMessages) {
+      html += `<pre class="prompt-payload">[${escapeHtml(String(message.role))}]\n${escapeHtml(String(message.content))}</pre>`;
+    }
+    html += '</div>';
   }
 
   // ⑤ 메타 정보
@@ -378,6 +449,37 @@ function renderInspectorContent(snapshot) {
   `;
 
   return html;
+}
+
+function bindInspectorAttributes(container, snapshot) {
+  const budgetTokens = Number(snapshot.budget_tokens || 0);
+  const totalTokens = Number(snapshot.total_token_estimate || 0);
+  const usage = budgetTokens > 0 ? Math.round((totalTokens / budgetTokens) * 100) : 0;
+  const usageColor = usage >= 95
+    ? 'var(--accent-danger)'
+    : (usage >= 80 ? '#f59e0b' : 'var(--text-primary)');
+  const usageElement = container.querySelector('.token-budget-usage');
+  if (usageElement) usageElement.style.color = usageColor;
+
+  const blocks = budgetTokens > 0 ? (snapshot.blocks || []) : [];
+  container.querySelectorAll('.token-segment').forEach((segment, index) => {
+    const block = blocks[index];
+    const color = BLOCK_COLORS[block.kind] || '#94a3b8';
+    const percent = Math.max(0, Math.min(100, Number(block.token_estimate) / budgetTokens * 100));
+    segment.style.width = `${percent}%`;
+    segment.style.background = color;
+    segment.title = `${String(block.kind)}: ${Number(block.token_estimate)}`;
+  });
+  const uniqueKinds = [...new Set(blocks.map(block => block.kind))];
+  container.querySelectorAll('.legend-dot').forEach((dot, index) => {
+    dot.style.background = BLOCK_COLORS[uniqueKinds[index]] || '#94a3b8';
+  });
+  container.querySelectorAll('.id-chip.lore').forEach((chip, index) => {
+    chip.title = String((snapshot.matched_lore_entry_ids || [])[index]);
+  });
+  container.querySelectorAll('.id-chip.truncated').forEach((chip, index) => {
+    chip.title = String((snapshot.truncated_history_message_ids || [])[index]);
+  });
 }
 
 /**
@@ -400,7 +502,7 @@ export async function refreshSceneState() {
       <div class="scene-details" style="font-size: 0.9rem; display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.8rem;">
         <div><strong>📍 장소:</strong> <span>${escapeHtml(state.location || '미정')}</span></div>
         <div><strong>🕒 시간대:</strong> <span>${escapeHtml(state.time_label || '미정')}</span></div>
-        <div><strong>👥 등장인물:</strong> <span>${escapeHtml(state.present_character_ids.join(', ') || '없음')}</span></div>
+        <div><strong>👥 등장인물:</strong> <span>${escapeHtml(state.present_character_ids.map(id => state.character_names?.[id] || id).join(', ') || '없음')}</span></div>
         <div><strong>📝 상황 요약:</strong> <p style="margin: 0.2rem 0; font-size: 0.85rem; line-height: 1.4;">${escapeHtml(state.situation_summary || '요약 없음')}</p></div>
       </div>
     `;
@@ -411,6 +513,16 @@ export async function refreshSceneState() {
       for (const e of state.active_events) {
         html += `<div class="event-item" style="font-size: 0.85rem; margin-top: 0.2rem;">• ${escapeHtml(e)}</div>`;
       }
+      html += '</div>';
+    }
+    if (state.active_facts.length > 0) {
+      html += '<div class="state-section"><h5>📌 확정 사실</h5>';
+      for (const fact of state.active_facts) html += `<div>• ${escapeHtml(fact)}</div>`;
+      html += '</div>';
+    }
+    if (state.unresolved_hooks.length > 0) {
+      html += '<div class="state-section"><h5>🧭 미해결 훅</h5>';
+      for (const hook of state.unresolved_hooks) html += `<div>• ${escapeHtml(hook)}</div>`;
       html += '</div>';
     }
 
@@ -435,7 +547,7 @@ export async function refreshSceneState() {
  */
 export async function showTurnResult(messageId) {
   let modal = document.getElementById('turn-result-modal');
-  if (modal) modal.remove();
+  if (modal) closeDialog(modal, { remove: true, restore: false });
   modal = document.createElement('div');
   modal.id = 'turn-result-modal';
   modal.className = 'modal';
@@ -444,7 +556,7 @@ export async function showTurnResult(messageId) {
 
   modal.innerHTML = `
     <div class="modal-content card" style="max-width: 600px; width: 90%; max-height: 80vh; overflow-y: auto; background: var(--bg-card); color: var(--text-primary); padding: 1.5rem; border-radius: 8px;">
-      <h3 class="card-title" style="margin-top: 0;">🔍 턴 분석 결과</h3>
+      <h3 class="card-title" id="turn-result-title" style="margin-top: 0;">🔍 턴 분석 결과</h3>
       <div id="turn-result-content">
         <p style="text-align: center; color: var(--text-secondary);">로딩 중...</p>
       </div>
@@ -454,9 +566,12 @@ export async function showTurnResult(messageId) {
     </div>
   `;
 
-  document.getElementById('btn-close-turn-result').addEventListener('click', () => {
-    modal.remove();
+  activateDialog(modal, {
+    initialFocus: '#btn-close-turn-result', label: '턴 분석 결과',
   });
+  document.getElementById('btn-close-turn-result').addEventListener(
+    'click', () => closeDialog(modal, { remove: true }),
+  );
 
   try {
     const res = await apiGet(`/messages/${messageId}/turn-result`);
@@ -487,6 +602,7 @@ export async function showTurnResult(messageId) {
         <span class="badge" style="background: var(--bg-sidebar); padding: 0.2rem 0.5rem; border-radius: 4px;">Status: ${escapeHtml(String(res.analysis_status))}</span>
         <span class="badge" style="background: var(--bg-sidebar); padding: 0.2rem 0.5rem; border-radius: 4px;">Outcome: ${escapeHtml(String(res.outcome))}</span>
       </div>
+      ${res.analysis_status === 'failed' ? `<p role="status" class="text-secondary">응답은 보존됐고 상태는 적용되지 않았습니다. ${escapeHtml(res.analysis_error || '')}</p>` : ''}
 
       <div class="info-section" style="margin-bottom: 0.8rem;">
         <strong>📝 턴 요약:</strong>

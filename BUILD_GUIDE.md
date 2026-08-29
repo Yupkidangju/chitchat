@@ -91,14 +91,14 @@ source .venv/bin/activate
 # pip를 항상 최신으로 유지
 python -m pip install --upgrade pip
 
-# requirements.txt 기반 의존성 설치
-pip install -r requirements.txt
+# hash-locked transitive 의존성 설치
+pip install --require-hashes -r requirements.lock
 
-# 현재 프로젝트 모듈(chitchat) 설치
-pip install -e ".[dev]"
+# 현재 프로젝트 모듈은 dependency 재해석 없이 설치
+pip install --no-deps -e .
 ```
 
-이 명령은 `pyproject.toml`의 `dependencies`와 `dev` optional-dependencies를 모두 설치한다.
+`requirements.lock`은 `pyproject.toml`의 runtime/dev 선언에서 생성하며 exact version과 artifact hash를 고정한다.
 
 ---
 
@@ -346,7 +346,7 @@ PyPI wheel 배포를 지원하려면 `frontend/`와 `alembic/`을 `src/chitchat/
 .venv/bin/pytest -q
 ```
 
-현재 기준선은 `280 passed`, ruff 0건, mypy 0건이다. 테스트 개수는 감소하면 원인을 문서화하기 전까지 Phase gate를 통과할 수 없다.
+현재 Turn 7 remediation 기준선은 fresh hash-locked venv의 `368 passed`, ruff 0건, mypy 58 files 0건이다. 테스트 개수는 감소하면 원인을 문서화하기 전까지 Phase gate를 통과할 수 없다.
 
 ### 12.2 예상 신규 파일
 
@@ -421,7 +421,7 @@ fresh app data 디렉토리로 패키지 실행 후 `scene_states`, `turn_result
 ### 12.7 배포 전 추가 체크리스트
 
 - [x] FIN-F001~FIN-F022 회귀 ledger 연결
-- [x] 280개 테스트 통과
+- [x] fresh `requirements.lock` 환경 303개 테스트 통과
 - [x] 후처리 실패가 durable failed TurnResult로 저장되고 state는 불변
 - [x] TurnResult 중복 insert와 stale revision/version이 rollback
 - [x] user 미선언 행동 및 unknown character attribution 거부

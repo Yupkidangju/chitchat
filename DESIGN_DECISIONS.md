@@ -353,7 +353,7 @@ AI Persona 모델을 **14개 필드(나이, 성별, 외모, 배경, 인간관계
 
 ~~(v0.2.0 원안)~~ Vibe Fill 결과를 미리보기 체크리스트로 표시 후 선택 항목만 Append.
 
-**(v1.1.0 구현)** API 호출 시 생성된 엔트리를 **즉시 DB에 자동 저장**하고, UI에 미리보기로 표시한다. 불필요한 엔트리는 생성 후 수동 삭제/편집으로 관리한다. 이 방식이 UX 흐름상 단순하고, PUT 편집 기능이 제공되므로 사후 조정이 용이하다.
+**Superseded by DD-35.** v1.1.0의 즉시 저장은 역사적 동작으로만 기록한다. 현재 계약은 strict draft를 반환하고 사용자 승인 후 batch UoW로 저장한다.
 
 ### 대안과 기각 사유
 
@@ -365,7 +365,7 @@ AI Persona 모델을 **14개 필드(나이, 성별, 외모, 배경, 인간관계
 
 ### 결과
 
-- `POST /lorebooks/{id}/vibe-fill` → 즉시 DB 저장 + 미리보기 표시.
+- **Superseded historical result:** v1.1.0은 즉시 저장했다. 현재는 draft 반환 후 approve batch endpoint로 저장한다.
 - `PUT /lore-entries/{id}` → 생성 후 수동 편집 가능.
 - `DELETE /lore-entries/{id}` → 불필요한 엔트리 삭제.
 
@@ -393,8 +393,7 @@ AI Persona 모델을 **14개 필드(나이, 성별, 외모, 배경, 인간관계
 
 - `vibe_fill_service.py`에서 비동기 순차 연쇄 호출 구현.
 - 이전 결과는 제목(Title)만 추출하여 토큰 절약.
-- 부분 실패 내성 확보 (3번째 청크에서 실패해도 1,2번째 결과는 유지).
-- (v1.1.0) `POST /worldbooks/{id}/vibe-fill` → 전체 청크 완료 후 결과 일괄 반환 + 즉시 DB 저장.
+- **Superseded historical result:** 부분 청크 성공과 즉시 저장은 폐기했다. 현재는 모든 청크가 strict validation을 통과해야 draft를 반환하고 승인 후 atomic 저장한다.
 
 ### 대안과 기각 사유
 
@@ -490,7 +489,7 @@ PySide6 데스크톱 앱의 크로스플랫폼 빌드 관리, Qt 이벤트 루�
 
 ---
 
-## DD-16: VibeSmith 9섹션 동적 캐릭터 시스템
+## DD-16: VibeSmith 동적 캐릭터 시스템 (legacy 9-section 기록)
 
 ### 배경
 
@@ -498,7 +497,7 @@ PySide6 데스크톱 앱의 크로스플랫폼 빌드 관리, Qt 이벤트 루�
 
 ### 결정
 
-**VibeSmith 9섹션 PersonaCard + DynamicCharacterState 분리 아키텍처를 채택한다.** 원본 캐릭터는 MD 문서로 보존하고, 동적 상태는 ZSTD 압축 후 SQLite에 저장한다.
+**역사적 결정:** VibeSmith PersonaCard + DynamicCharacterState 분리 아키텍처를 채택했다. 현재 생성 계약의 section 수와 draft 정책은 DD-35가 대체한다.
 
 ### 대안과 기각 사유
 
@@ -510,7 +509,7 @@ PySide6 데스크톱 앱의 크로스플랫폼 빌드 관리, Qt 이벤트 루�
 
 ### 결과
 
-- `PersonaCardRow`: 9섹션 메타데이터 + `persona_json` (전체 JSON)
+- `PersonaCardRow`: legacy source metadata + `persona_json` (archive compatibility)
 - `DynamicStateRow`: ZSTD 압축 바이너리 (`state_blob`), 세션별 버전 관리
 - `MemoryRow`: 기억 엔트리 (트리거 타입, 감정 임팩트)
 - `DynamicStateEngine`: 매 AI 응답 후 상태 갱신 → 프롬프트에 동적 주입
@@ -550,7 +549,7 @@ PySide6 데스크톱 앱의 크로스플랫폼 빌드 관리, Qt 이벤트 루�
 
 ### 배경
 
-VibeSmith 9섹션 캐릭터 시스템은 대화가 진행되면서 관계/기억/감정이 동적으로 변화해야 한다. 이 변화를 매 턴마다 반영하되, 갱신 실패가 채팅 흐름을 차단해서는 안 된다.
+VibeSmith 캐릭터 시스템은 대화가 진행되면서 관계/기억/감정이 동적으로 변화해야 한다. 이 변화를 매 턴마다 반영하되, 갱신 실패가 채팅 흐름을 차단해서는 안 된다.
 
 ### 결정
 
@@ -1037,3 +1036,148 @@ Accepted implementation contract — report 8은 당시 독립 HOLD, report 9는
 - 각 시점의 전체 판정은 `docs/audit/`에서 가장 높은 번호로 존재하는 독립 read-only 보고서가 지배한다.
 - 문서에 특정 report 번호를 적을 때는 “당시” 또는 기준일이 있는 snapshot으로만 표현하며, 더 높은 번호의 독립 보고서가 생성되면 자동으로 대체되는 계보다.
 - 현재 문서 복구는 coder 작업이므로 전체 HOLD 해제는 다음 numbered 독립 read-only re-audit에서만 가능하다.
+
+---
+
+## DD-35: Turn 2 strict draft, grounded state, closed transport 계약
+
+### 상태
+
+Implemented, independent re-audit pending — `docs/multi_audit/2/final_audit_report_2.md`의 HOLD를 해소하기 위한 contract-first 결정이며 coder evidence는 `docs/remediation/turn2_remediation_evidence.md`다.
+
+### 결정
+
+1. Vibe Persona는 versioned 10-section strict source이고 Persona/Lore/World 생성은 명시적 승인 전까지 draft다.
+2. Persona source의 behavioral section과 starting relationship을 runtime prompt/initial DynamicState가 소비한다.
+3. Lore/World는 bounded strict parse, complete chunk success, category provenance, idempotent batch UoW를 사용한다.
+4. Provider/WS completion은 total deadline, meaningful text, awaited ordered sender와 protocol limits를 만족해야 성공이다.
+5. post-turn canon mutation은 current-turn evidence와 semantic diff를 요구한다. `no_change`/`failed`에서 모든 state는 불변이다.
+6. message/session/character/blob identity와 migration topology/FK는 write 전 fail-stop한다.
+7. active turn 삭제는 coordinator closing/cancel/await가 소유한다.
+8. 모든 RP continuity와 failure는 compact/wide UI에서 keyboard/ARIA 및 DOM-safe 방식으로 관찰 가능해야 한다.
+
+### 결과
+
+- 기존 immediate-save, partial-success, keyword fallback mutation, fire-and-forget sender 문구는 이 결정을 기준으로 폐기한다.
+- 기존 데이터는 파괴적으로 변환하지 않는다. legacy Persona source는 archival로 읽을 수 있으나 strict v1 runtime policy로 승격하려면 validation을 통과해야 한다.
+- coder evidence는 독립 PASS가 아니며 구현 완료 뒤 새 numbered audit turn이 판정한다.
+
+---
+
+## DD-36: Turn 3 residual boundary closure
+
+### 상태
+
+Historical coder remediation claim, superseded by Turn 4 independent HOLD — coder evidence는 provenance이며 남은 경계는 DD-37이 소유한다.
+
+### 결정
+
+1. validation은 top-level presence가 아니라 nested typed model과 active bounded reference graph를 보장한다.
+2. cache refresh와 failure compensation은 primary success path와 동일한 transaction/identity strength를 사용한다.
+3. timeout은 iterator close까지 포함하며 producer/sender failure는 한 transport outcome으로 합성한다.
+4. Scene grounding은 모든 add/remove/resolve operation과 canonical name-to-ID mapping에 대칭 적용한다.
+5. dynamic UI value는 DOM property로만 설정하고 compact primary navigation/dialog/recovery를 완료한다.
+6. 환경 재현성은 lock 파일 존재가 아니라 fresh hash-locked venv에서 전체 gate가 통과해야 완료다.
+
+### 결과
+
+- 검증된 Turn 3 FIN 항목은 변경하지 않는다.
+- coder 단계는 HOLD를 유지하고 새 numbered independent audit만 전체 판정을 갱신한다.
+
+---
+
+## DD-37: Turn 4 typed provenance와 DOM lifecycle closure
+
+### 상태
+
+Historical coder remediation claim, superseded by Turn 5 independent HOLD — 남은 causal binding과 page lifecycle은 DD-38이 소유한다.
+
+### 결정
+
+1. dynamic Persona map은 공용 key/value/count validator를 사용하고 모든 경계를 limit±1로 검증한다.
+2. Scene patch의 자연어 근거는 patch literal substring이 아니라 typed `operation/canonical_target/source_message/source_span` 목록으로 표현한다. exact span과 지정 message를 검증하고 character target은 profile name mapping에 연결한다.
+3. dialog close는 controller API 하나로 수렴하며 hide/remove/save/navigation과 DOM 외부 제거 감시 모두 동일한 focus restore/cleanup을 수행한다.
+4. frontend의 동적 attribute는 HTML string encoder가 아니라 DOM property, `dataset`, `ariaLabel`, `title` 할당으로만 생성한다.
+5. reference validation은 HTTP 422 stable contract로, stream failure는 allowlisted WebSocket error contract로 정규화한다. raw exception은 client와 일반 오류 로그에 포함하지 않는다.
+
+### 결과
+
+- §19.1 keyword fallback은 historical/superseded이며 failed/no-change state immutable 계약을 뒤집지 않는다.
+- Turn 2~4 sealed evidence와 Verified FIN 판정은 보존한다.
+- coder 검증은 HOLD를 유지하고 다음 numbered independent audit만 최종 판정을 갱신한다.
+
+---
+
+## DD-38: Operation-specific causality와 route-scoped event ownership
+
+### 상태
+
+Historical coder remediation claim, superseded by Turn 6 independent HOLD — 남은 rapid-navigation ownership은 DD-39가 소유한다.
+
+### 결정
+
+1. text Scene target은 normalized target이 evidence span에 직접 포함되어야 하며 unrelated exact quote를 거부한다.
+2. character는 profile canonical name mapping, flag는 코드 소유 token별 positive/inverse alias mapping으로 source span과 연결한다. 알 수 없는 flag token은 canonical token이 span에 나타나야 한다.
+3. evidence 문자열 상한은 최대 patch text 상한 2,000자에 맞추고 각 operation의 실제 patch field bound는 Pydantic 모델이 계속 소유한다.
+4. 앱 router가 navigation마다 하나의 AbortController를 발급하고 이전 controller를 abort한다. persistent container delegation은 해당 signal 없이는 등록하지 않는다.
+5. repeated navigation 검증은 page별 1/2/10회 왕복, user action 1회, API side effect 1회, dialog visible/initial focus/close restore를 실제 package에서 측정한다.
+
+### 결과
+
+- unrelated-existing-span validation 실패는 SceneState와 revision을 불변으로 유지한다.
+- Turn 2~5 sealed evidence와 Verified FIN 판정은 보존한다.
+- coder 검증은 HOLD를 유지하고 다음 numbered independent audit만 판정을 갱신한다.
+
+---
+
+## DD-39: Router generation과 abortable renderer continuation
+
+### 상태
+
+Historical coder remediation claim, superseded by Turn 7 independent HOLD — 남은 mutation completion policy는 DD-40이 소유한다.
+
+### 배경
+
+listener 자체는 AbortSignal로 정리됐지만 Chat/UserPersona/Settings 등 일부 renderer가 signal을 fetch/await continuation에 전달하지 않아 500ms 응답 중 10ms navigation에서 stale DOM과 uncaught promise가 재현됐다.
+
+### 결정
+
+1. router generation과 AbortController를 navigation의 단일 authority로 둔다.
+2. 네 REST helper는 optional signal을 fetch option으로 전달한다.
+3. 10개 renderer는 primary fetch에 signal을 전달하고 await 직후 abort/stale이면 return한다.
+4. `AbortError`는 expected navigation cancellation이며 toast, fallback DOM, console error로 변환하지 않는다.
+5. reusable Chrome fixture가 page별 500ms delay/10ms away-navigation과 normal 1/2/10 matrix를 검증한다.
+
+### 결과
+
+- destination page만 DOM/listener/focus를 소유한다.
+- stale response는 action/API side effect를 만들지 않는다.
+- Turn 2~6 sealed evidence와 Verified FIN 판정은 보존한다.
+- coder 단계는 HOLD를 유지하고 다음 numbered independent audit만 판정을 갱신한다.
+
+---
+
+## DD-40: Explicit mutation은 durable, stale UI completion은 폐기
+
+### 상태
+
+Implemented with coder verification, independent Turn 8 re-audit pending HOLD — 독립 입력은 `docs/multi_audit/7/final_audit_report_7.md`, coder evidence는 `docs/remediation/turn7_remediation_evidence.md`다.
+
+### 배경
+
+primary GET cancellation은 정상화됐지만 route signal을 mutation fetch에도 전달해 UserPersona delete와 Settings save가 AbortError toast로 노출됐다. 사용자가 이미 제출한 mutation을 navigation이 암묵적으로 취소하는 정책은 durable outcome도 불명확하게 만든다.
+
+### 결정
+
+1. UserPersona create/update/delete 및 Settings save/reset은 route signal 없이 서버 completion까지 실행한다.
+2. handler는 await 뒤 `signal.aborted`를 확인해 stale UI/toast/render commit을 0으로 만든다.
+3. current route의 실제 transport failure만 error toast로 표시한다.
+4. 500ms delayed mutation 후 10ms navigation에서 request complete 1회와 API 재조회 durable state를 함께 검증한다.
+5. primary GET은 계속 AbortSignal을 사용한다.
+
+### 결과
+
+- client cancellation 의미는 stale response discard이고 server mutation 의미는 exactly-once durable completion이다.
+- destination nav/DOM/focus는 mutation completion의 영향을 받지 않는다.
+- Turn 2~7 sealed evidence와 Verified FIN 판정은 보존한다.
+- coder 단계는 HOLD를 유지하고 다음 numbered independent audit만 판정을 갱신한다.

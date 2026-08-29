@@ -7,11 +7,12 @@
 // - 엔트리 편집 모달: 제목, 내용, 우선순위 필드 수정
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
+import { activateDialog, closeDialog } from '../dialog.js';
 
 /**
  * 월드북 페이지를 렌더링한다.
  */
-export async function renderWorldbooks(container) {
+export async function renderWorldbooks(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
@@ -26,7 +27,8 @@ export async function renderWorldbooks(container) {
     <div id="wb-modal" class="modal" style="display: none;"></div>
   `;
 
-  await loadWorldbooks();
+  await loadWorldbooks(signal);
+  if (signal?.aborted) return;
 
   document.getElementById('btn-add-worldbook').addEventListener('click', () => {
     showWorldbookCreateModal();
@@ -47,33 +49,43 @@ export async function renderWorldbooks(container) {
       case 'showWorldEntryEditModal': { apiGet(`/worldbooks/entries/${actionId}`).then(e => showWorldEntryEditModal(e)).catch(() => {}) }; break;
       case 'closeModal': {
         const mid = el.dataset.modalId;
-        if (mid) { const modal = document.getElementById(mid); if (modal) modal.style.display = 'none'; }
+        if (mid) { const modal = document.getElementById(mid); if (modal) closeDialog(modal); }
         break;
       }
     }
-  });
+  }, { signal });
 }
 
-async function loadWorldbooks() {
+async function loadWorldbooks(signal) {
   const listEl = document.getElementById('worldbook-list');
   try {
-    const books = await apiGet('/worldbooks');
+    const books = await apiGet('/worldbooks', { signal });
+    if (signal?.aborted) return;
     if (books.length === 0) {
       listEl.innerHTML = '<div style="text-align: center; padding: 2rem; color: var(--text-secondary);"><p>월드북이 없습니다</p></div>';
       return;
     }
     listEl.innerHTML = books.map(b => `
-      <div class="profile-card" data-id="${b.id}">
-        <div class="profile-info" style="cursor: pointer;" data-action="showWorldEntries" data-id="${b.id}" data-extra1="${escapeHtml(b.name)}">
+      <div class="profile-card">
+        <div class="profile-info" style="cursor: pointer;" data-action="showWorldEntries">
           <strong>${escapeHtml(b.name)}</strong>
           <span class="text-secondary" style="font-size: 0.8rem;">${escapeHtml(b.description || '설명 없음')}</span>
         </div>
         <div class="profile-actions">
-          <button class="btn btn-sm btn-danger" data-action="deleteWorldbook" data-id="${b.id}">삭제</button>
+          <button class="btn btn-sm btn-danger" data-action="deleteWorldbook">삭제</button>
         </div>
       </div>
     `).join('');
+    listEl.querySelectorAll('.profile-card').forEach((card, index) => {
+      const book = books[index];
+      card.dataset.id = book.id;
+      const info = card.querySelector('[data-action="showWorldEntries"]');
+      info.dataset.id = book.id;
+      info.dataset.extra1 = book.name;
+      card.querySelector('[data-action="deleteWorldbook"]').dataset.id = book.id;
+    });
   } catch (err) {
+    if (err.name === 'AbortError') return;
     showToast(`로드 실패: ${err.message}`, 'error', 5000);
     listEl.innerHTML = '<p class="session-empty">데이터를 불러올 수 없습니다</p>';
   }
@@ -101,6 +113,7 @@ function showWorldbookCreateModal() {
       </form>
     </div>
   `;
+  activateDialog(modal, { initialFocus: '#wb-name', label: 'Worldbook 생성' });
   document.getElementById('wb-create-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -108,7 +121,7 @@ function showWorldbookCreateModal() {
         name: document.getElementById('wb-name').value,
         description: document.getElementById('wb-desc').value,
       });
-      modal.style.display = 'none';
+      closeDialog(modal);
       await loadWorldbooks();
     } catch (err) { showToast(`오류: ${err.message}`, 'error', 5000); }
   });
@@ -139,8 +152,8 @@ async function showWorldEntries(worldbookId, bookName) {
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
         <h3 class="card-title" style="margin: 0;">🌐 ${escapeHtml(bookName)} 항목</h3>
         <div style="display: flex; gap: 0.5rem;">
-          <button class="btn btn-primary btn-sm" data-action="showWorldVibeFillModal" data-id="${worldbookId}" data-extra1="${escapeHtml(bookName)}">✨ AI 생성</button>
-          <button class="btn btn-sm" data-action="showWorldEntryForm" data-id="${worldbookId}">+ 수동 추가</button>
+          <button class="btn btn-primary btn-sm" data-action="showWorldVibeFillModal">✨ AI 생성</button>
+          <button class="btn btn-sm" data-action="showWorldEntryForm">+ 수동 추가</button>
         </div>
       </div>
     `;
@@ -153,13 +166,25 @@ async function showWorldEntries(worldbookId, bookName) {
           <div><strong>${escapeHtml(e.title)}</strong></div>
           <div class="text-secondary" style="font-size: 0.8rem; margin: 0.25rem 0;">${escapeHtml(e.content.substring(0, 120))}${e.content.length > 120 ? '...' : ''}</div>
           <div style="display: flex; gap: 0.5rem; margin-top: 0.25rem;">
-            <button class="btn btn-sm" data-action="showWorldEntryEditModal" data-id="${e.id}">편집</button>
-            <button class="btn btn-sm btn-danger" data-action="deleteWorldEntry" data-id="${e.id}" data-extra1="${worldbookId}" data-extra2="${escapeHtml(bookName)}">삭제</button>
+            <button class="btn btn-sm" data-action="showWorldEntryEditModal">편집</button>
+            <button class="btn btn-sm btn-danger" data-action="deleteWorldEntry">삭제</button>
           </div>
         </div>
       `).join('');
     }
     detail.innerHTML = html;
+    const vibeButton = detail.querySelector('[data-action="showWorldVibeFillModal"]');
+    vibeButton.dataset.id = worldbookId;
+    vibeButton.dataset.extra1 = bookName;
+    detail.querySelector('[data-action="showWorldEntryForm"]').dataset.id = worldbookId;
+    detail.querySelectorAll('.entry-item').forEach((item, index) => {
+      const entry = entries[index];
+      item.querySelector('[data-action="showWorldEntryEditModal"]').dataset.id = entry.id;
+      const remove = item.querySelector('[data-action="deleteWorldEntry"]');
+      remove.dataset.id = entry.id;
+      remove.dataset.extra1 = worldbookId;
+      remove.dataset.extra2 = bookName;
+    });
   } catch (err) {
     showToast(`로드 실패: ${err.message}`, 'error', 5000);
     detail.innerHTML = '<p class="session-empty">데이터를 불러올 수 없습니다</p>';
@@ -185,6 +210,7 @@ function showWorldEntryForm(worldbookId) {
       </form>
     </div>
   `;
+  activateDialog(modal, { initialFocus: '#we-title', label: 'World entry 생성' });
   document.getElementById('we-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -194,7 +220,7 @@ function showWorldEntryForm(worldbookId) {
         priority: parseInt(document.getElementById('we-priority').value),
         enabled: true,
       });
-      modal.style.display = 'none';
+      closeDialog(modal);
       await showWorldEntries(worldbookId, '월드북');
     } catch (err) { showToast(`오류: ${err.message}`, 'error', 5000); }
   });
@@ -215,19 +241,19 @@ function showWorldEntryEditModal(entry) {
       <form id="we-edit-form">
         <div class="form-group">
           <label>제목</label>
-          <input type="text" id="we-edit-title" class="input" value="${escapeHtml(entry.title)}" required>
+          <input type="text" id="we-edit-title" class="input" required>
         </div>
         <div class="form-group">
           <label>내용</label>
-          <textarea id="we-edit-content" class="input" rows="6">${escapeHtml(entry.content)}</textarea>
+          <textarea id="we-edit-content" class="input" rows="6"></textarea>
         </div>
         <div class="form-group">
           <label>우선순위</label>
-          <input type="number" id="we-edit-priority" class="input" value="${entry.priority}" min="0" max="1000">
+          <input type="number" id="we-edit-priority" class="input" min="0" max="1000">
         </div>
         <div class="form-group">
           <label style="display: flex; align-items: center; gap: 0.5rem;">
-            <input type="checkbox" id="we-edit-enabled" ${entry.enabled ? 'checked' : ''}>
+            <input type="checkbox" id="we-edit-enabled">
             활성화
           </label>
         </div>
@@ -238,6 +264,11 @@ function showWorldEntryEditModal(entry) {
       </form>
     </div>
   `;
+  document.getElementById('we-edit-title').value = entry.title;
+  document.getElementById('we-edit-content').value = entry.content;
+  document.getElementById('we-edit-priority').value = String(entry.priority);
+  document.getElementById('we-edit-enabled').checked = Boolean(entry.enabled);
+  activateDialog(modal, { initialFocus: '#we-edit-title', label: 'World entry 편집' });
   document.getElementById('we-edit-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -247,7 +278,7 @@ function showWorldEntryEditModal(entry) {
         priority: parseInt(document.getElementById('we-edit-priority').value),
         enabled: document.getElementById('we-edit-enabled').checked,
       });
-      modal.style.display = 'none';
+      closeDialog(modal);
       showToast('항목이 수정되었습니다.', 'success');
       await showWorldEntries(entry.worldbook_id, '월드북');
     } catch (err) { showToast(`수정 실패: ${err.message}`, 'error', 5000); }
@@ -296,45 +327,6 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
       } catch { providerModels[prov.id] = []; }
     }
 
-    // 캐릭터 체크박스
-    let personaCheckboxes = '';
-    if (personas.length === 0) {
-      personaCheckboxes = '<p class="text-secondary" style="font-size: 0.85rem;">페르소나 없음</p>';
-    } else {
-      personaCheckboxes = personas.map(p => `
-        <label style="display: flex; align-items: center; gap: 0.5rem; padding: 0.2rem 0; cursor: pointer;">
-          <input type="checkbox" class="world-vf-persona" value="${p.id}">
-          <span>${escapeHtml(p.name)}</span>
-        </label>
-      `).join('');
-    }
-
-    // 로어북 체크박스
-    let lorebookCheckboxes = '';
-    if (lorebooks.length === 0) {
-      lorebookCheckboxes = '<p class="text-secondary" style="font-size: 0.85rem;">로어북 없음</p>';
-    } else {
-      lorebookCheckboxes = lorebooks.map(lb => `
-        <label style="display: flex; align-items: center; gap: 0.5rem; padding: 0.2rem 0; cursor: pointer;">
-          <input type="checkbox" class="world-vf-lorebook" value="${lb.id}">
-          <span>${escapeHtml(lb.name)}</span>
-        </label>
-      `).join('');
-    }
-
-    // 카테고리 체크박스 (기본 전체 선택)
-    const categoryCheckboxes = WORLD_CATEGORIES.map(c => `
-      <label style="display: flex; align-items: center; gap: 0.5rem; padding: 0.2rem 0; cursor: pointer;">
-        <input type="checkbox" class="world-vf-category" value="${c.key}" checked>
-        <span><strong>${c.label}</strong> <span class="text-secondary" style="font-size: 0.8rem;">${c.desc}</span></span>
-      </label>
-    `).join('');
-
-    // Provider 옵션
-    let providerOptions = providers.map(p =>
-      `<option value="${p.id}">${escapeHtml(p.name)} (${p.provider_kind})</option>`
-    ).join('');
-
     modal.innerHTML = `
       <div class="modal-content card" style="max-width: 700px; max-height: 85vh; overflow-y: auto;">
         <h3 class="card-title">✨ AI 세계관 엔트리 생성</h3>
@@ -347,20 +339,20 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
             <div class="form-group">
               <label>참조 캐릭터 (선택)</label>
               <div style="max-height: 120px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem;">
-                ${personaCheckboxes}
+                <div id="world-vf-personas"></div>
               </div>
             </div>
             <div class="form-group">
               <label>참조 로어북 (선택)</label>
               <div style="max-height: 120px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem;">
-                ${lorebookCheckboxes}
+                <div id="world-vf-lorebooks"></div>
               </div>
             </div>
           </div>
           <div class="form-group">
             <label>생성 카테고리</label>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0; max-height: 200px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem;">
-              ${categoryCheckboxes}
+              <div id="world-vf-categories"></div>
             </div>
           </div>
           <div class="form-group">
@@ -372,9 +364,7 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
             <div class="form-group">
               <label>Provider</label>
-              <select id="world-vf-provider" class="input">
-                ${providerOptions}
-              </select>
+              <select id="world-vf-provider" class="input"></select>
             </div>
             <div class="form-group">
               <label>Model</label>
@@ -391,9 +381,27 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
         <div id="world-vf-result" style="margin-top: 1rem; display: none;"></div>
       </div>
     `;
+    activateDialog(modal, { initialFocus: '#world-vf-text', label: 'World Vibe draft 생성' });
 
     // Provider 변경 시 Model 목록 갱신
     const provSelect = document.getElementById('world-vf-provider');
+    const appendChecks = (targetId, items, className, labelFor) => {
+      const target = document.getElementById(targetId);
+      if (!items.length) target.textContent = '선택 가능한 항목이 없습니다.';
+      for (const item of items) {
+        const label = document.createElement('label'); const input = document.createElement('input');
+        input.type = 'checkbox'; input.className = className; input.value = item.id ?? item.key;
+        if (className === 'world-vf-category') input.checked = true;
+        label.append(input, document.createTextNode(` ${labelFor(item)}`)); target.appendChild(label);
+      }
+    };
+    appendChecks('world-vf-personas', personas, 'world-vf-persona', item => item.name);
+    appendChecks('world-vf-lorebooks', lorebooks, 'world-vf-lorebook', item => item.name);
+    appendChecks('world-vf-categories', WORLD_CATEGORIES, 'world-vf-category', item => `${item.label} ${item.desc}`);
+    for (const provider of providers) {
+      const option = document.createElement('option'); option.value = provider.id;
+      option.textContent = `${provider.name} (${provider.provider_kind})`; provSelect.appendChild(option);
+    }
     const modelSelect = document.getElementById('world-vf-model');
     const updateModels = () => {
       const models = providerModels[provSelect.value] || [];
@@ -421,7 +429,7 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
       submitBtn.textContent = '⏳ 생성 중... (카테고리 청크별 호출)';
 
       try {
-        const entries = await apiPost(`/worldbooks/${worldbookId}/vibe-fill`, {
+        const draft = await apiPost(`/worldbooks/${worldbookId}/vibe-fill`, {
           vibe_text: vibeText,
           persona_ids: personaIds,
           lorebook_ids: lorebookIds,
@@ -434,19 +442,31 @@ async function showWorldVibeFillModal(worldbookId, bookName) {
         resultEl.style.display = 'block';
         resultEl.innerHTML = `
           <div class="card" style="background: var(--surface-elevated);">
-            <h4>✅ ${entries.length}개 엔트리 생성 완료!</h4>
+            <h4>생성 draft ${draft.entries.length}개</h4>
+            <p class="text-secondary">모든 category chunk가 완료됐습니다. 검토 후 승인해야 저장됩니다.</p>
             <div style="max-height: 200px; overflow-y: auto;">
-              ${entries.map(e => `
+              ${draft.entries.map(e => `
                 <div style="padding: 0.5rem 0; border-bottom: 1px solid var(--border);">
                   <strong>${escapeHtml(e.title)}</strong>
+                  <span class="text-secondary">${escapeHtml(e.category)}</span>
                   <div class="text-secondary" style="font-size: 0.8rem;">${escapeHtml(e.content.substring(0, 80))}...</div>
                 </div>
               `).join('')}
             </div>
+            <button type="button" class="btn btn-primary" id="world-vf-approve">승인하고 모두 저장</button>
           </div>
         `;
-        showToast(`${entries.length}개 세계관 엔트리가 생성되었습니다!`, 'success');
-        await showWorldEntries(worldbookId, bookName);
+        document.getElementById('world-vf-approve').addEventListener('click', async () => {
+          try {
+            const saved = await apiPost(`/worldbooks/${worldbookId}/vibe-fill/approve`, {
+              request_id: crypto.randomUUID(), entries: draft.entries,
+            });
+            showToast(`${saved.length}개 세계관 엔트리를 저장했습니다.`, 'success');
+            await showWorldEntries(worldbookId, bookName);
+            closeDialog(modal);
+          } catch (err) { showToast(`저장 실패: ${err.message}`, 'error', 5000); }
+        });
+        showToast('세계관 draft가 생성되었습니다.', 'info');
       } catch (err) {
         showToast(`생성 실패: ${err.message}`, 'error', 5000);
       } finally {

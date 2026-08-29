@@ -88,7 +88,9 @@ class TestFirstRunSmoke:
                 display_name="Gemini 2.0 Flash",
                 context_window_tokens=1048576,
                 max_output_tokens=8192,
-                supported_parameters_json=json.dumps(["temperature", "top_p", "top_k"]),
+                supported_parameters_json=json.dumps([
+                    "temperature", "top_p", "top_k", "max_output_tokens",
+                ]),
                 supports_streaming=1,
                 supports_system_prompt=1,
                 supports_json_mode=1,
@@ -107,7 +109,6 @@ class TestFirstRunSmoke:
         # === 3단계: ModelProfile 생성 ===
         prof_svc = ProfileService(repos)
         settings = json.dumps({
-            "context_window_tokens": 1048576,
             "max_output_tokens": 8192,
             "temperature": 0.7,
             "top_p": 0.95,
@@ -220,31 +221,21 @@ class TestFirstRunSmoke:
     def test_model_profile_requires_provider(self, repos, key_store):
         """ModelProfile 생성 시 Provider ID가 유효해야 한다."""
         prof_svc = ProfileService(repos)
-        # Provider 없이 ModelProfile 생성은 허용되지만 (FK constraint는 DB 레벨)
-        # UI에서는 Provider 콤보가 비어있으면 저장 불가
-        mp = prof_svc.save_model_profile(
-            name="고아 프로필",
-            provider_profile_id="nonexistent_prov",
-            model_id="fake-model",
-            settings_json="{}",
-        )
-        # DB에 저장은 되지만 (SQLite FK 기본 비활성),
-        # 실사용 시 chat_service.start_stream에서 Provider 조회 실패로 에러
-        assert mp.id
+        with pytest.raises(ValueError, match="활성 Provider"):
+            prof_svc.save_model_profile(
+                name="고아 프로필", provider_profile_id="nonexistent_prov",
+                model_id="fake-model", settings_json="{}",
+            )
 
     def test_chat_profile_requires_model_profile(self, repos, key_store):
         """ChatProfile이 ModelProfile을 참조하는지 검증."""
         prof_svc = ProfileService(repos)
-        cp = prof_svc.save_chat_profile(
-            name="테스트",
-            model_profile_id="nonexistent_mp",
-            ai_persona_ids=[],
-            lorebook_ids=[],
-            worldbook_ids=[],
-            prompt_order_json="[]",
-            system_base="test",
-        )
-        assert cp.model_profile_id == "nonexistent_mp"
+        with pytest.raises(ValueError, match="ModelProfile"):
+            prof_svc.save_chat_profile(
+                name="테스트", model_profile_id="nonexistent_mp",
+                ai_persona_ids=[], lorebook_ids=[], worldbook_ids=[],
+                prompt_order_json="[]", system_base="test",
+            )
 
     def test_service_layer_encapsulation(self, repos, key_store):
         """ChatService가 repos를 직접 노출하지 않고 도우미 메서드를 제공하는지 검증."""

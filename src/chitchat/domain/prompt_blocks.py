@@ -31,11 +31,20 @@ class PromptBlock:
     content: str
     token_estimate: int
     source_id: str | None = None
+    source_category: str | None = None
 
     @staticmethod
-    def create(kind: PromptBlockKind, content: str, source_id: str | None = None) -> PromptBlock:
+    def create(
+        kind: PromptBlockKind,
+        content: str,
+        source_id: str | None = None,
+        source_category: str | None = None,
+    ) -> PromptBlock:
         """블록을 생성하고 토큰을 자동 추정한다."""
-        return PromptBlock(kind=kind, content=content, token_estimate=estimate_tokens(content), source_id=source_id)
+        return PromptBlock(
+            kind=kind, content=content, token_estimate=estimate_tokens(content),
+            source_id=source_id, source_category=source_category,
+        )
 
 
 @dataclass

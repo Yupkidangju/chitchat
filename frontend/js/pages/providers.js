@@ -4,12 +4,13 @@
 // Provider CRUD, 연결 테스트, 모델 목록 가져오기를 UI에서 처리한다.
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
+import { activateDialog, closeDialog } from '../dialog.js';
 
 /**
  * Provider 페이지를 렌더링한다.
  * @param {HTMLElement} container - #page-container
  */
-export async function renderProviders(container) {
+export async function renderProviders(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
@@ -24,7 +25,8 @@ export async function renderProviders(container) {
   `;
 
   // 공급자 목록 로드
-  await loadProviders();
+  await loadProviders(signal);
+  if (signal?.aborted) return;
 
   // 새 공급자 추가 버튼
   document.getElementById('btn-add-provider').addEventListener('click', () => {
@@ -43,16 +45,17 @@ export async function renderProviders(container) {
       case 'deleteProvider': deleteProvider(actionId); break;
       case 'closeProviderForm': closeProviderForm(); break;
     }
-  });
+  }, { signal });
 }
 
 /**
  * 공급자 목록을 API에서 가져와 렌더링한다.
  */
-async function loadProviders() {
+async function loadProviders(signal) {
   const listEl = document.getElementById('provider-list');
   try {
-    const providers = await apiGet('/providers');
+    const providers = await apiGet('/providers', { signal });
+    if (signal?.aborted) return;
     if (providers.length === 0) {
       listEl.innerHTML = `
         <div style="text-align: center; padding: 2rem; color: var(--text-secondary);">
@@ -64,23 +67,31 @@ async function loadProviders() {
     }
 
     listEl.innerHTML = providers.map(p => `
-      <div class="provider-card" data-id="${p.id}">
+      <div class="provider-card">
         <div class="provider-info">
           <span class="provider-kind-badge">${getKindLabel(p.provider_kind)}</span>
           <strong>${escapeHtml(p.name)}</strong>
-          <span class="provider-status ${p.enabled ? 'active' : 'inactive'}">
+          <span class="provider-status">
             ${p.enabled ? '● 활성' : '○ 비활성'}
           </span>
           ${p.has_api_key ? '<span class="key-indicator">🔑</span>' : ''}
         </div>
         <div class="provider-actions">
-          <button class="btn btn-sm" data-action="testProvider" data-id="${p.id}">테스트</button>
-          <button class="btn btn-sm" data-action="fetchModels" data-id="${p.id}">모델 가져오기</button>
-          <button class="btn btn-sm btn-danger" data-action="deleteProvider" data-id="${p.id}">삭제</button>
+          <button class="btn btn-sm" data-action="testProvider">테스트</button>
+          <button class="btn btn-sm" data-action="fetchModels">모델 가져오기</button>
+          <button class="btn btn-sm btn-danger" data-action="deleteProvider">삭제</button>
         </div>
       </div>
     `).join('');
+    listEl.querySelectorAll('.provider-card').forEach((card, index) => {
+      const provider = providers[index];
+      card.dataset.id = provider.id;
+      card.querySelectorAll('[data-action]').forEach(action => { action.dataset.id = provider.id; });
+      const status = card.querySelector('.provider-status');
+      status?.classList.add(provider.enabled ? 'active' : 'inactive');
+    });
   } catch (err) {
+    if (err.name === 'AbortError') return;
     showToast(`로드 실패: ${err.message}`, 'error', 5000);
     listEl.innerHTML = '<p class="session-empty">데이터를 불러올 수 없습니다</p>';
   }
@@ -98,7 +109,7 @@ function showProviderForm(existing = null) {
       <form id="provider-form">
         <div class="form-group">
           <label>이름</label>
-          <input type="text" id="pf-name" class="input" value="${existing?.name || ''}" required>
+          <input type="text" id="pf-name" class="input" required>
         </div>
         <div class="form-group">
           <label>종류</label>
@@ -114,11 +125,11 @@ function showProviderForm(existing = null) {
         </div>
         <div class="form-group">
           <label>Base URL (선택)</label>
-          <input type="text" id="pf-baseurl" class="input" value="${existing?.base_url || ''}" placeholder="http://localhost:1234/v1">
+          <input type="text" id="pf-baseurl" class="input" placeholder="http://localhost:1234/v1">
         </div>
         <div class="form-group">
           <label>타임아웃 (초)</label>
-          <input type="number" id="pf-timeout" class="input" value="${existing?.timeout_seconds || 60}" min="5" max="300">
+          <input type="number" id="pf-timeout" class="input" min="5" max="300">
         </div>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">${existing ? '수정' : '생성'}</button>
@@ -127,6 +138,10 @@ function showProviderForm(existing = null) {
       </form>
     </div>
   `;
+  document.getElementById('pf-name').value = existing?.name || '';
+  document.getElementById('pf-baseurl').value = existing?.base_url || '';
+  document.getElementById('pf-timeout').value = String(existing?.timeout_seconds || 60);
+  activateDialog(modal, { initialFocus: '#pf-name', label: 'Provider 편집' });
 
   document.getElementById('provider-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -152,7 +167,7 @@ function showProviderForm(existing = null) {
 }
 
 function closeProviderForm() {
-  document.getElementById('provider-form-modal').style.display = 'none';
+  closeDialog(document.getElementById('provider-form-modal'));
 }
 
 async function testProvider(id) {
@@ -189,5 +204,3 @@ function getKindLabel(kind) {
 }
 
 // [v1.0.0 삭제] escapeHtml() — api.js 전역 모듈로 이동 (교훈 12번, 의존성 명시화)
-
-

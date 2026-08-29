@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "run_directory": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/8",
+  "reports": [
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/8/sub_audit_01_remediation_reaudit.md",
+      "sha256": "094df35d41e17b8ee07b00d22867d8c603acfbad675e2911793f66fbcdd8a8b8",
+      "size": 9191,
+      "sealed_at_utc": "2026-08-29T07:49:36.244101+00:00"
+    }
+  ],
+  "missing_source_reports": [],
+  "finalized_at_utc": "2026-08-29T07:49:36.342897+00:00"
+}

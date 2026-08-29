@@ -24,7 +24,7 @@ def encode_scene_state(state: SceneState) -> bytes:
     return compressed
 
 
-def decode_scene_state(blob: bytes) -> SceneState:
+def decode_scene_state(blob: bytes, *, expected_session_id: str | None = None) -> SceneState:
     if len(blob) > MAX_COMPRESSED_STATE_BYTES:
         raise SceneStateBlobError("SceneState 압축 크기가 상한을 초과합니다.")
     try:
@@ -33,7 +33,10 @@ def decode_scene_state(blob: bytes) -> SceneState:
         )
         if len(raw) >= MAX_DECOMPRESSED_STATE_BYTES:
             raise SceneStateBlobError("SceneState 해제 크기가 상한을 초과합니다.")
-        return SceneState.model_validate_json(raw)
+        state = SceneState.model_validate_json(raw)
+        if expected_session_id is not None and state.session_id != expected_session_id:
+            raise SceneStateBlobError("SceneState blob의 session identity가 row와 일치하지 않습니다.")
+        return state
     except SceneStateBlobError:
         raise
     except Exception as exc:

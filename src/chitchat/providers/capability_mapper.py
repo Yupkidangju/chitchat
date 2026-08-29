@@ -64,7 +64,10 @@ def map_gemini_model(raw: dict[str, Any]) -> ModelCapability:
         supported_parameters=_GEMINI_DEFAULT_PARAMS.copy(),
         supports_streaming=True,
         supports_system_prompt=True,
-        supports_json_mode="generateContent" in raw.get("supported_generation_methods", []),
+        supports_json_mode=(
+            raw.get("supports_json_mode") is True
+            or "application/json" in raw.get("supported_response_mime_types", [])
+        ),
         raw=raw,
     )
 
@@ -121,7 +124,10 @@ def map_openrouter_model(raw: dict[str, Any]) -> ModelCapability:
         supported_parameters=supported,
         supports_streaming=True,
         supports_system_prompt=True,
-        supports_json_mode=True,
+        supports_json_mode=any(
+            value in raw_params
+            for value in ("response_format", "structured_outputs", "json_schema")
+        ),
         raw=raw,
     )
 

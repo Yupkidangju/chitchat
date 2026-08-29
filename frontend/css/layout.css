@@ -57,6 +57,12 @@ body {
 }
 
 .nav-item {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
   padding: var(--space-sm) var(--space-md);
   cursor: pointer;
   font-size: var(--font-size-sm);
@@ -64,6 +70,8 @@ body {
   transition: all var(--transition-fast);
   border-left: 3px solid transparent;
 }
+
+.nav-item:focus-visible { outline: 3px solid var(--accent-primary); outline-offset: -3px; }
 
 .nav-item:hover {
   background: rgba(233, 69, 96, 0.1);
@@ -160,7 +168,8 @@ body {
   }
 
   .sidebar-footer {
-    display: none;
+    display: block;
+    overflow-x: auto;
   }
 
   #content {

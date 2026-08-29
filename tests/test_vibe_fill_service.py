@@ -16,7 +16,7 @@ from chitchat.services.vibe_fill_service import VibeFillService
 
 class DummyProvider:
     async def stream_chat(self, profile, request, api_key):
-        yield ChatStreamChunk(delta='[{"title": "Test Entry", "content": "test", "priority": 100}]')
+        yield ChatStreamChunk(delta='[{"title": "Test Entry", "category": "history", "content": "test", "priority": 100}]')
 
 class DummyRegistry:
     def get_provider(self, kind):

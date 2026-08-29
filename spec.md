@@ -60,7 +60,7 @@
 | Compression | ZSTD (동적 상태 blob) |
 | Secrets | 홈 폴더 앱 데이터의 로컬 암호화 저장소 |
 | Supported Providers | Gemini, OpenRouter, LM Studio |
-| Persona System | VibeSmith 9-Section Dynamic Persona |
+| Persona System | VibeSmith v1 10-section Dynamic Persona |
 | License posture | RisuAI code, UI, assets, text, schema를 복제하지 않는 독립 구현 |
 
 ### 1.1 한 줄 제품 정의
@@ -215,7 +215,7 @@ chitchat v1.0
 ├─ API Layer: FastAPI REST + WebSocket endpoints
 ├─ Service Layer: use cases, transactions, orchestration
 ├─ Domain Layer:
-│  ├─ VibeSmith Persona (9-section dynamic persona cards)
+│  ├─ VibeSmith Persona (schema metadata + 10 content sections)
 │  ├─ DynamicStateEngine (기억/관계/감정/이벤트 실시간 갱신)
 │  ├─ PromptAssembler v2 (동적 상태 블록 주입)
 │  └─ LorebookMatcher (키워드 매칭)
@@ -288,7 +288,7 @@ main.py
 
 ### 5.3 VibeSmith 페르소나 아키텍처 (v1.0)
 
-VibeSmith는 짧은 바이브 입력에서 9섹션 동적 페르소나 카드를 생성하고,
+VibeSmith는 짧은 바이브 입력에서 schema metadata와 10개 content section의 동적 페르소나 draft를 생성하고,
 대화 진행에 따라 동적 상태를 실시간으로 갱신하는 시스템이다.
 
 ```txt
@@ -324,7 +324,7 @@ VibeFill은 3단계 연쇄 생성 파이프라인으로 구성된다.
 
 Phase 1: 캐릭터 생성
   입력: 바이브 텍스트
-  출력: 9섹션 동적 페르소나 카드 (PersonaCard)
+  출력: strict 10-section Persona draft → 사용자 승인 → canonical AIPersona
   API:  POST /personas/vibe-fill
 
 Phase 2: 로어북 생성
@@ -356,7 +356,7 @@ AI가 생성한 캐릭터, 로어 엔트리, 월드 엔트리는 모두 수동 �
 
 | 엔티티 | API | 편집 UI |
 |---|---|---|
-| PersonaCard | `PUT /personas/{id}` | 9섹션 접이식 편집 + JSON 원문 편집 토글 |
+| PersonaCard | `POST/PUT /personas` | 10-section draft 승인 + 접이식 편집 + JSON 원문 편집 토글 |
 | LoreEntry | `PUT /lore-entries/{id}` | 제목, 키워드, 내용, 우선순위, 활성 상태 |
 | WorldEntry | `PUT /world-entries/{id}` | 제목, 내용, 우선순위, 활성 상태 |
 
@@ -802,7 +802,7 @@ Unique index: `(provider_profile_id, model_id)`.
 | skills | TEXT | NOT NULL, default="" | 특기/능력 |
 | interests | TEXT | NOT NULL, default="" | 취미/관심사 |
 | weaknesses | TEXT | NOT NULL, default="" | 약점/두려움 |
-| source_persona_json | TEXT | NOT NULL, default="{}" | VibeSmith 9섹션 원문 JSON; canonical AIPersona와 함께 보존 |
+| source_persona_json | TEXT | NOT NULL, default="{}" | VibeSmith v1 10-section 원문과 runtime policy source |
 
 #### `lorebooks`, `lore_entries`, `worldbooks`, `world_entries`
 
@@ -1489,13 +1489,13 @@ chitchat.spec
 
 ## 19.1 v1.2.0 계획: 턴 결과 및 장면 상태 영속화
 
-> 상태: **기능 remediation Verified, 전체 audit gate HOLD** — `docs/audit/audit_report_9.md`는 coder remediation evidence이며, 2026-08-29 기준 독립 report 10은 FIN-F005/FIN-F012를 Verified로 유지하면서 FIN-F019/XPF-F003 문서 provenance 복구 전까지 HOLD로 판정했다.
+> 상태: **Historical plan — current runtime contract는 §19.3, §19.3.1, §19.3.2 및 DD-35~DD-37**이다. 이 절의 초기 fallback 문구는 현재 구현 권위가 아니며, 최신 독립 판정은 고정 report 번호를 자기선언하지 않고 더 높은 numbered audit이 대체한다.
 >
 > 목표 버전: `v1.2.0`
 >
 > 구현 기준: `AI_IMPLEMENTATION_DOC_STANDARD.md`
 >
-> 권위 순서: 이 절의 계약 → DD-31 → `designs.md` → `implementation_summary.md` → `audit_roadmap.md`
+> 당시 권위 순서(Historical): 이 절의 계약 → DD-31 → `designs.md` → `implementation_summary.md` → `audit_roadmap.md`. 현재 권위 순서는 §19.3.2와 DD-37을 우선한다.
 
 ### 19.1.1 목표
 
@@ -1507,7 +1507,7 @@ chitchat.spec
 2. 세션마다 정확히 하나의 현재 `SceneState`가 존재한다.
 3. AI는 전체 장면을 덮어쓰지 않고 검증된 `SceneStatePatch`만 제안한다.
 4. 사용자가 선언하지 않은 행동·감정·동의·이동은 확정 사실로 기록되지 않는다.
-5. 후처리 분석 실패 시 assistant 메시지와 SceneState는 보존된다. DynamicState는 기존 키워드 fallback이 감지한 변화만 허용한다.
+5. **Superseded:** 후처리 분석 실패 시 keyword fallback으로 DynamicState를 변경하던 초기 계획은 폐기됐다. 현재 `failed`/`no_change`는 SceneState, DynamicState, Memory를 모두 불변으로 유지한다.
 6. 다음 턴 프롬프트는 최신 SceneState를 읽는다.
 
 ### 19.1.2 비목표
@@ -1582,7 +1582,7 @@ TurnOutcome = Literal[
     "no_state_change",
 ]
 AnalysisStatus = Literal["applied", "no_change", "failed"]
-DynamicStateMode = Literal["ai", "keyword_fallback", "unchanged"]
+DynamicStateMode = Literal["ai", "unchanged"]
 
 class TurnResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1616,7 +1616,7 @@ class TurnResult(BaseModel):
 - `analysis_status="applied"`이면 비어 있지 않은 `scene_patch`가 필요하다.
 - `analysis_status="no_change"`이면 `scene_patch=None`, `analysis_error=None`이어야 한다.
 - `analysis_status="failed"`이면 `scene_patch=None`, `analysis_error`가 필요하다.
-- `dynamic_state_mode="keyword_fallback"`은 구조화 AI 분석 실패 후 기존 `_keyword_fallback_analysis()`가 실행된 경우에만 사용한다.
+- 구조화 분석 실패는 `dynamic_state_mode="unchanged"`이며 모든 state를 보존한다.
 
 ### 19.1.5 SceneStatePatch 적용 규칙
 
@@ -1657,8 +1657,7 @@ assistant_message_saved
   -> post_turn_analyzing
       -> applied: TurnResult insert + SceneState revision 증가 + DynamicState 갱신
       -> no_change: TurnResult insert, SceneState/DynamicState 변경 없음
-      -> failed: failed TurnResult insert, SceneState 변경 없음,
-                 기존 keyword fallback이 감지한 경우에만 DynamicState 변경
+      -> failed: failed TurnResult insert, SceneState/DynamicState/Memory 변경 없음
 ```
 
 - 분석 timeout: `30초`
@@ -1667,7 +1666,7 @@ assistant_message_saved
 - 분석 temperature: Provider가 지원하면 `0.1`, 미지원이면 Provider 기본값
 - 분석 max output: `2048 tokens`
 - 후처리 실패는 WebSocket `error` 이벤트를 발생시키지 않는다.
-- 구조화 분석 실패 시 기존 `_keyword_fallback_analysis()`를 유지한다. fallback 결과와 failed TurnResult는 같은 transaction에서 저장한다.
+- 구조화 분석 실패 시 state mutation fallback을 실행하지 않고 failed TurnResult만 보상 transaction에 저장한다.
 
 ### 19.1.8 저장 계약
 
@@ -1816,7 +1815,7 @@ WebSocket 완료 이벤트:
 | TR-SC04 | 순수 대사는 no_change로 저장 | analyzer fixture test |
 | TR-SC05 | 사용자가 선언하지 않은 행동은 player_commitments에서 거부 | policy fixture test |
 | TR-SC06 | invalid revision/character/event/flag patch는 전체 거부 | validator test |
-| TR-SC07 | 분석 실패 시 assistant 메시지 보존, Scene 변경 0건, Dynamic은 keyword fallback만 허용 | integration test |
+| TR-SC07 | 분석 실패 시 assistant 메시지 보존, Scene/Dynamic/Memory 변경 0건 | integration test |
 | TR-SC08 | DB 저장 실패 시 Scene/Dynamic/TurnResult 전체 rollback | transaction test |
 | TR-SC09 | 다음 턴 prompt에 최신 SceneState 블록 포함 | prompt test |
 | TR-SC10 | Scene/Turn Inspector가 조회 전용으로 결과 표시 | browser manual + API test |
@@ -1905,6 +1904,92 @@ WebSocket 완료 이벤트:
 - `chat_messages(session_id, created_at, id)` index는 recent history와 cursor order를 지원한다. `chat_messages(session_id, role)` index는 turn count를 지원한다.
 - recent/page/count `EXPLAIN QUERY PLAN`에는 `SCAN chat_messages`와 `USE TEMP B-TREE FOR ORDER BY`가 없어야 한다.
 - 1천/1만/10만 message fixture에서 각 hot query는 로컬/CI SQLite 기준 100 ms 미만이어야 한다. query-plan gate가 주된 구조적 완료 기준이고 latency는 회귀 경보 기준이다.
+
+### 19.3 Multi-audit Turn 2 contract-first remediation
+
+> 상태: **coder remediation/verification 완료, 독립 재감사 대기 HOLD** — 기준은 `docs/multi_audit/2/final_audit_report_2.md`, 계획은 `docs/remediation/turn2_remediation_plan.md`, 실행 증거는 `docs/remediation/turn2_remediation_evidence.md`다.
+
+- Vibe Persona v1은 `schema_version` metadata와 `generation_summary`, `fixed_canon`, `core_dynamic`, `social_model`, `behavior_rules`, `habits`, `emotional_dynamics`, `memory_policy`, `response_rules`, `coherence_report` 10개 content section을 모두 요구한다.
+- Persona/Lore/World 생성은 저장되지 않은 bounded draft를 반환한다. 사용자가 검토·승인한 뒤 별도 create/batch endpoint로 저장하며 실패·취소 draft는 canon에 영향을 주지 않는다.
+- source Persona JSON의 behavior/emotion/memory/response/habit section은 archival 전용이 아니라 first/next prompt와 analyzer의 bounded runtime policy source다. `social_model.relationship_state`는 session 생성 시 character별 DynamicState 초기값으로 투영한다.
+- Lore/World draft는 1~10개, title 120자, content 16 KiB, key 최대 16개/각 80자, 전체 JSON 256 KiB를 넘지 않는다. 일부 invalid item, 중복, requested category 불일치 또는 chunk 하나의 실패도 전체 failed다.
+- World category는 `world_entries.category`에 영속화하고 API·prompt source metadata에 유지한다. 승인 저장은 batch UoW와 request idempotency key로 all-or-nothing 적용한다.
+- Provider stream은 profile `timeout_seconds` 안에 종료하고 공백이 아닌 assistant text를 최소 1 byte 생산해야 한다. empty/malformed/timeout/cancel은 assistant 성공 row를 만들지 않고 stable error와 recoverable session status를 반환한다.
+- WebSocket sender는 bounded queue와 awaited ordered send를 사용한다. frame 32 KiB, per-session aggregate rate, connection/idle timeout을 server boundary에서 강제한다.
+- post-turn mutation은 current user/assistant content의 exact evidence span을 요구한다. 근거 없는 fact/location/flag/commitment는 failed/unresolved로 격리한다. semantic delta가 없으면 `no_change`이며 Scene/Dynamic/Memory version은 불변이다.
+- `no_change`와 `failed`는 SceneState, 모든 DynamicState, Memory 전체 불변이다. keyword fallback mutation은 지원하지 않는다.
+- TurnResult의 두 message, SceneState, DynamicState row와 decoded blob은 같은 session/character identity여야 한다. 불일치는 transaction과 prompt 소비 전에 fail-stop한다.
+- migration은 revision별 complete topology와 `PRAGMA foreign_key_check`를 DDL/stamp 전에 검증한다. partial/orphan DB는 변경 없이 중단하고 같은 입력으로 재실행 가능해야 한다.
+- session 삭제는 coordinator closing 상태에서 새 turn을 거부하고 active provider/post-turn task를 cancel·await한 뒤 graph를 삭제한다.
+- UI는 모든 selected character state, facts/hooks, post-turn status와 recoverable error를 wide panel 및 compact drawer에서 제공한다. UserPersona CRUD, Vibe draft 승인, 실제 bounded Provider payload의 pre/post inspector를 제공한다.
+- navigation/session/tab/dialog는 semantic element, keyboard, roving focus, Escape, focus restore를 지원한다. 외부/DB/error 문자열은 `textContent`/DOM property 또는 context-safe encoder만 사용한다.
+- request별 `output_language`가 있으면 그것이 authority이고 없을 때만 global preference를 사용한다. JSON mode capability는 Provider raw evidence가 명시한 경우에만 true다.
+- API 오류는 stable `{error:{code,message}}` 의미와 413/422/409 status로 정규화하며 stack/raw secret/provider body를 client에 노출하지 않는다.
+
+### 19.3.1 Turn 3 residual closure
+
+> 상태: **Historical coder remediation claim, Turn 4 독립 HOLD로 대체** — 기준은 `docs/multi_audit/4/final_audit_report_4.md`이며, Turn 3 evidence는 provenance로만 유지한다.
+
+- Persona v1의 모든 nested section은 versioned typed model로 검증한다. 임의 dict, wrong scalar/list type, field/item/byte bound 초과와 extra nested key를 거부한다.
+- Vibe `persona_ids`/`lorebook_ids`는 존재하고 활성인 대상만 허용한다. 하나라도 missing/disabled이면 생성 호출 전 fail-closed하며 active context는 item 수와 UTF-8 byte budget으로 제한한다.
+- Provider model refresh는 기존 cache를 유지한 채 새 capability 전체를 하나의 transaction으로 검증·교체한다. 중간 실패는 old cache를 그대로 보존한다.
+- Provider/Vibe/PostTurn iterator cleanup은 total operation deadline 안에 포함한다. `aclose()`가 deadline 안에 끝나지 않으면 bounded cancellation 후 stable failure로 종료한다.
+- WebSocket producer와 sender failure를 함께 감시하며 send failure 시 queue wait를 중단하고 stable error/close로 복구한다. Uvicorn은 protocol-level `ws_max_size=32 KiB`를 적용한다.
+- Scene grounding은 add/set뿐 아니라 remove/resolve/leave를 포함한 모든 destructive operation에 typed evidence span을 요구한다. natural character name evidence는 ChatProfile의 canonical name→ID mapping을 거쳐 검증한다.
+- failed TurnResult 보상 경로도 success UoW와 동일한 user/assistant role 및 same-session attribution validator를 사용한다.
+- compact navigation은 Settings를 포함한 모든 primary destination을 제공한다. WebSocket close/error는 visible recovery action과 streaming reset을 제공한다.
+- setup/edit modal은 `role=dialog`, `aria-modal`, accessible name, Escape, initial focus, focus restore를 공통 lifecycle로 적용한다.
+- 동적 값은 quoted HTML attribute에 문자열 보간하지 않는다. input/select/checkbox와 dataset은 DOM property API로 설정한다.
+- request `output_language`는 optional이다. 명시하면 request가 우선하고 생략하면 global preference가 authority다.
+- REST text bounds는 UTF-8 byte 기준을 service boundary에서 재검증한다. WebSocket close/reason과 client error에는 raw exception을 노출하지 않는다.
+- release verification은 새 temporary venv를 `requirements.lock --require-hashes`로 설치한 뒤 pytest/ruff/mypy/build/package smoke를 실행해야 한다.
+
+### 19.3.2 Turn 4 residual closure
+
+> 상태: **Historical coder remediation claim, Turn 5 독립 HOLD로 대체** — 독립 입력은 `docs/multi_audit/5/final_audit_report_5.md`; Turn 4 evidence는 provenance로 유지한다.
+
+- Persona dynamic map은 map count뿐 아니라 각 key/value의 명시적 문자 상한을 적용하고 `limit-1`, `limit`, `limit+1`을 결정적으로 검증한다.
+- 모든 Scene mutation은 `operation`, canonical `target`, `source_message`, current-turn `source_span`으로 구성된 typed evidence를 정확히 하나 이상 가진다. flag의 내부 key/value literal 대신 지정 message의 자연어 exact span이 인과 근거이며, character target은 canonical ID/name mapping을 추가 검증한다.
+- dialog controller가 Cancel, Escape, Save 성공, programmatic hide/remove와 navigation teardown을 소유하고 열기 전 focus target을 복구한다.
+- 외부·DB·Provider 문자열은 HTML template의 동적 attribute에 보간하지 않는다. `aria*`, `title`, `dataset`, `value`, ID와 action metadata는 element 생성 후 DOM property API로만 설정한다.
+- 선택 reference의 missing/disabled/duplicate/count/byte validation 실패는 Provider 호출 전에 stable HTTP 422 `VALIDATION_ERROR`로 반환한다.
+- WebSocket normal error event와 close reason은 allowlist된 stable message만 노출하며 raw service/provider exception과 secret-like text는 client 및 일반 로그에 포함하지 않는다.
+- coder fixture와 fresh locked package/Chrome 결과는 독립 판정이 아니며, 다음 numbered audit만 HOLD/PASS를 갱신한다.
+
+### 19.3.3 Turn 5 causal evidence와 SPA lifecycle closure
+
+> 상태: **Historical coder remediation claim, Turn 6 독립 HOLD로 대체** — 독립 입력은 `docs/multi_audit/6/final_audit_report_6.md`; Turn 5 evidence는 provenance로 유지한다.
+
+- location/time/summary/event/fact/hook mutation evidence는 normalized target 자체가 지정된 current-turn exact span에 포함되어야 한다. message에 존재하지만 target과 무관한 span은 canon 근거가 아니며 state/revision을 변경하지 않는다.
+- character mutation은 canonical ID→name mapping, flag mutation은 코드가 소유한 canonical key token→natural alias/state mapping을 통과해야 한다. analyzer가 제출한 임의 alias만으로 관계를 승인하지 않는다.
+- evidence `canonical_target`, `normalized_claim`, `source_span`은 최대 2,000자를 표현해 `situation_summary`의 허용 상한과 일치한다. 각 Scene field/list/key/value의 기존 최대 상한은 그대로 강제한다.
+- SPA renderer가 persistent page container에 등록하는 listener는 route-scoped AbortSignal의 단일 소유권을 가진다. navigation/re-render 전에 이전 signal을 abort하며 1/2/10회 왕복 후에도 action과 API side effect는 정확히 1회다.
+- dialog open은 재방문 횟수와 무관하게 visible 상태, initial focus, focus trap과 close restore를 유지한다.
+- coder evidence는 독립 PASS가 아니며 다음 numbered audit만 전체 HOLD/PASS를 갱신한다.
+
+### 19.3.4 Turn 6 rapid-navigation closure
+
+> 상태: **Historical coder remediation claim, Turn 7 독립 HOLD로 대체** — 독립 입력은 `docs/multi_audit/7/final_audit_report_7.md`; Turn 6 evidence는 provenance로 유지한다.
+
+- router는 navigation마다 단조 증가 generation과 AbortController를 발급한다. 이전 generation의 renderer는 destination nav, DOM, focus 또는 action owner가 될 수 없다.
+- `apiGet`/`apiPost`/`apiPut`/`apiDelete`는 optional `AbortSignal`을 실제 `fetch`에 전달한다. abort는 사용자 오류 toast나 runtime error로 승격하지 않는다.
+- Chat, UserPersona, Settings를 포함한 10개 primary renderer는 route signal을 받고 모든 primary await 이후 `signal.aborted` 또는 stale generation이면 DOM/listener/focus 변경 없이 종료한다.
+- 검증 fixture는 각 page의 primary endpoint 응답을 500ms 지연하고 navigation 시작 10ms 후 away page를 선택한다.
+- 10개 page 각각에서 destination active nav와 destination 고유 DOM이 일치하고 runtime error, stale listener/action/API side effect는 모두 0이어야 한다.
+- normal-speed 1/2/10회 왕복 fixture와 dialog visible/initial focus/close restore 계약도 계속 통과해야 한다.
+- coder evidence는 독립 PASS가 아니며 다음 numbered audit만 전체 판정을 갱신한다.
+
+### 19.3.5 Turn 7 durable mutation completion
+
+> 상태: **coder remediation/locked verification 완료, Turn 8 독립 재감사 전까지 HOLD** — 독립 입력은 `docs/multi_audit/7/final_audit_report_7.md`, coder evidence는 `docs/remediation/turn7_remediation_evidence.md`다.
+
+- UserPersona create/update/delete와 Settings save/reset은 사용자가 제출한 durable mutation intent다. navigation AbortSignal을 mutation fetch에 전달하지 않고 서버 응답까지 정확히 한 번 실행한다.
+- mutation 시작 10ms 뒤 away-navigation이 발생해도 이전 route는 성공/실패 toast, DOM refresh, focus 변경 또는 후속 action을 commit하지 않는다.
+- mutation의 server durable outcome은 create 1행 추가, update 대상 값 변경, delete 대상 부재, save 설정 값 반영, reset 기본값 반영으로 API 재조회해 검증한다.
+- mutation transport 자체가 실제 실패하고 route가 여전히 current일 때만 error toast를 표시한다. stale route의 성공/실패 응답은 조용히 폐기한다.
+- fixture는 각 POST/PUT/DELETE를 500ms 지연하고 10ms 뒤 away-navigation한다. destination nav/DOM 일치, AbortError toast/runtime error 0, request completion 1회와 durable outcome 일치를 요구한다.
+- primary GET은 §19.3.4의 abortable policy를 유지한다. durable mutation 정책을 read cancellation에 확장하지 않는다.
+- coder evidence는 독립 PASS가 아니며 다음 numbered audit만 전체 판정을 갱신한다.
 
 ---
 

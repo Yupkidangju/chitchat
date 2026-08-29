@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 from alembic import command
@@ -48,6 +50,21 @@ _DYNAMIC_TABLES = {"persona_cards", "dynamic_states", "memories"}
 _TURN_TABLES = {"scene_states", "turn_results"}
 
 
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
+def _index_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f'PRAGMA index_list("{table}")')}
+
+
+def _has_dynamic_ai_fk(conn: sqlite3.Connection) -> bool:
+    return any(
+        row[2] == "ai_personas" and row[3] == "character_id"
+        for row in conn.execute('PRAGMA foreign_key_list("dynamic_states")')
+    )
+
+
 def run_migrations(db_path: Path) -> None:
     """Alembic 마이그레이션을 프로그래밍 방식으로 실행한다.
 
@@ -71,6 +88,9 @@ def run_migrations(db_path: Path) -> None:
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
         tables = {row[0] for row in cursor.fetchall()}
+        fk_errors = cursor.execute("PRAGMA foreign_key_check").fetchall()
+        if fk_errors:
+            raise RuntimeError(f"migration preflight FK violation: {len(fk_errors)}건")
 
         if "ai_personas" in tables and "alembic_version" not in tables:
             cursor.execute("PRAGMA table_info(ai_personas)")
@@ -84,7 +104,20 @@ def run_migrations(db_path: Path) -> None:
             if (tables & _DYNAMIC_TABLES and not has_dynamic) or (tables & _TURN_TABLES and not has_turn):
                 raise RuntimeError("partial DB topology: revision table 집합이 불완전합니다.")
             needs_stamp = True
-            if has_turn:
+            source_column = "source_persona_json" in existing_cols
+            if source_column and not (has_turn and has_dynamic and _has_dynamic_ai_fk(conn)):
+                raise RuntimeError("partial DB topology: b41 schema mutation이 불완전합니다.")
+            if source_column:
+                stamp_target = "b41f0c8e2d90"
+                message_indexes = _index_names(conn, "chat_messages")
+                if {
+                    "ix_chat_messages_session_created_id",
+                    "ix_chat_messages_session_role",
+                }.issubset(message_indexes):
+                    stamp_target = "d72f8a4c91b3"
+                    if "category" in _columns(conn, "world_entries"):
+                        stamp_target = "e83b7c2d4f10"
+            elif has_turn:
                 stamp_target = "a1c6a13881f4"
             elif has_dynamic:
                 stamp_target = "947fb5f9abf0"
@@ -99,11 +132,33 @@ def run_migrations(db_path: Path) -> None:
     alembic_cfg.set_main_option("sqlalchemy.url", url)
     alembic_cfg.set_main_option("script_location", str(_ALEMBIC_DIR))
 
-    # alembic_version 테이블이 없는 기존 DB에 대한 호환성 처리
-    if needs_stamp:
-        logger.info("기존 DB topology를 완전 revision %s로 스탬프합니다.", stamp_target)
-        command.stamp(alembic_cfg, stamp_target)
-
-    logger.info("Alembic 마이그레이션 시작: %s", url)
-    command.upgrade(alembic_cfg, "head")
-    logger.info("Alembic 마이그레이션 완료.")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    backup_path: Path | None = None
+    had_database = db_path.exists() and db_path.stat().st_size > 0
+    if had_database:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{db_path.name}.migration-", suffix=".backup",
+            dir=db_path.parent, delete=False,
+        ) as backup:
+            backup_path = Path(backup.name)
+        shutil.copy2(db_path, backup_path)
+    try:
+        if needs_stamp:
+            logger.info("기존 DB topology를 완전 revision %s로 스탬프합니다.", stamp_target)
+            command.stamp(alembic_cfg, stamp_target)
+        logger.info("Alembic 마이그레이션 시작: %s", url)
+        command.upgrade(alembic_cfg, "head")
+        with sqlite3.connect(str(db_path)) as verify_conn:
+            post_fk_errors = verify_conn.execute("PRAGMA foreign_key_check").fetchall()
+            if post_fk_errors:
+                raise RuntimeError(f"migration postflight FK violation: {len(post_fk_errors)}건")
+        logger.info("Alembic 마이그레이션 완료.")
+    except Exception:
+        if backup_path is not None and backup_path.exists():
+            shutil.copy2(backup_path, db_path)
+        elif not had_database:
+            db_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if backup_path is not None:
+            backup_path.unlink(missing_ok=True)

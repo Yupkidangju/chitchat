@@ -25,7 +25,7 @@ Provider 등록 → Key 저장/연결 테스트 → 모델 목록 불러오기 �
 - 저장소: SQLite 로컬 파일
 - Secret 저장: 홈 폴더 앱 데이터의 로컬 암호화 저장소, DB에는 `secret_ref`만 저장
 - 지원 Provider: Gemini, OpenRouter, LM Studio
-- 캐릭터 시스템: VibeSmith 9섹션 동적 페르소나 + ZSTD 압축 상태 저장
+- 캐릭터 시스템: VibeSmith v1 10-section draft/승인 + ZSTD 압축 상태 저장
 
 ### 대상 사용자
 
@@ -580,7 +580,7 @@ Vibe Fill UX 흐름:
 2. Provider + Model 선택
 3. "✨ AI로 채우기" 클릭 → AsyncSignalBridge로 비동기 LLM 호출
 4. 로딩 중: "🔄 캐릭터 생성 중..." 상태 표시, 버튼 비활성화
-5. 성공 시: 14개 필드를 한꺼번에 채움
+5. 성공 시: strict 10-section draft를 표시하고 사용자가 승인한 경우에만 저장
 6. 사용자가 결과 검토 후 수정
 7. "💾 저장" 클릭
 
@@ -606,7 +606,7 @@ Vibe Fill UX 흐름 (v1.1.0 구현):
 4. 바이브 텍스트 입력
 5. Provider 드롭다운 → Model 드롭다운 (연동 갱신)
 6. "🎨 생성" 클릭 → `POST /lorebooks/{id}/vibe-fill` 호출
-7. 서버에서 VibeFillService.generate_lore_entries() → LLM 호출 → 자동 DB 저장
+7. 서버에서 strict Lore draft 생성 → 사용자 승인 → batch UoW 저장
 8. 생성된 엔트리 미리보기 표시 + 목록 자동 새로고침
 9. 반복 사용 가능 (기존 엔트리 유지, 중복 방지 컨텍스트 자동 주입)
 
@@ -653,7 +653,7 @@ Vibe Fill UX 흐름 (v1.1.0 구현):
    - Provider + Model 드롭다운 (연동 갱신)
 4. "🌍 생성" 클릭 → `POST /worldbooks/{id}/vibe-fill` 호출
 5. 서버에서 카테고리를 2~3개씩 청크 분할하여 다중 LLM 호출
-6. 생성된 엔트리 자동 DB 저장 → 미리보기 표시 + 목록 새로고침
+6. 모든 category chunk 완료 → draft 미리보기 → 사용자 승인 → category 포함 batch 저장
 
 수동 편집 (v1.1.0 신규):
 
@@ -1470,3 +1470,37 @@ v1.2.0에는 retry, patch 승인, 직접 수정, rollback CTA를 만들지 않�
 3. 실패 상태에서도 assistant content와 Prompt Inspector는 정상 유지한다.
 4. 현재 Scene State와 선택 메시지의 과거 Turn Result를 혼동하지 않도록 제목에 시점을 표시한다.
 5. 기존 Prompt Inspector 렌더러와 공용 escape/탭/focus 유틸을 재사용한다.
+
+## 19. SPA rapid-navigation lifecycle
+
+```txt
+nav click
+  → previous AbortController.abort()
+  → generation +1 / new signal
+  → destination nav active
+  → renderer primary fetch(signal)
+      ├─ response before navigation: destination DOM commit
+      └─ aborted/stale: DOM/listener/focus commit 0
+```
+
+- Chat, Provider, Model, Persona, UserPersona, Lore, World, ChatProfile, PromptOrder, Settings 10개 page가 동일 lifecycle을 사용한다.
+- primary response를 500ms 지연한 상태에서 10ms 뒤 다른 navigation을 선택해도 active nav와 고유 destination DOM이 같아야 한다.
+- stale renderer는 error/empty state/toast/dialog를 그리지 않고 listener와 API action을 남기지 않는다.
+- destination focus 정책과 기존 dialog initial/restore 정책은 normal navigation과 동일하다.
+- abort는 오류 상태가 아니라 route cancellation이므로 사용자에게 표시하지 않는다.
+
+### 19.1 Durable mutation과 stale UI
+
+```txt
+submit mutation
+  → POST/PUT/DELETE (route signal 미전달)
+  → 10ms 뒤 navigation 가능
+  → server durable commit
+  → old handler sees signal.aborted
+  → toast / DOM refresh / focus commit 0
+```
+
+- UserPersona create/update/delete와 Settings save/reset에 적용한다.
+- mutation이 완료되기 전에 이동해도 destination 화면은 유지된다.
+- server 결과는 destination과 분리된 API 재조회로 확인한다.
+- current route에서 실제 mutation 실패가 발생한 경우에만 기존 error toast를 표시한다.

@@ -61,7 +61,9 @@ class PromptService:
         if session_id:
             scene_row = self._repos.scene_states.get_by_session_id(session_id)
             if scene_row:
-                state = decode_scene_state(scene_row.state_blob)
+                state = decode_scene_state(
+                    scene_row.state_blob, expected_session_id=session_id,
+                )
                 state_data = state.model_dump()
 
                 parts = ["[현재 장면 상태(SceneState)]"]
@@ -134,6 +136,21 @@ class PromptService:
                 for label, value in _ext_fields:
                     if value:
                         lines.append(f"{label}: {value}")
+                try:
+                    source = json.loads(ai.source_persona_json or "{}")
+                except (json.JSONDecodeError, TypeError) as exc:
+                    raise ValueError(f"페르소나 '{ai.id}' source JSON이 손상되었습니다.") from exc
+                runtime_sections = [
+                    ("행동 규칙", "behavior_rules"),
+                    ("감정 역학", "emotional_dynamics"),
+                    ("기억 정책", "memory_policy"),
+                    ("응답 규칙", "response_rules"),
+                    ("습관/몸짓", "habits"),
+                ]
+                for label, key in runtime_sections:
+                    value = source.get(key)
+                    if isinstance(value, dict) and value:
+                        lines.append(f"{label}: {json.dumps(value, ensure_ascii=False)}")
                 ai_parts.append("\n".join(lines))
         ai_text = "\n\n".join(ai_parts) if ai_parts else None
 
@@ -144,7 +161,11 @@ class PromptService:
                 row = self._repos.dynamic_states.get_by_character_session(aid, session_id)
                 persona = self._repos.ai_personas.get_by_id(aid)
                 if row is not None and persona is not None:
-                    dynamic_state = state_engine.decompress_state(row.state_blob)
+                    dynamic_state = state_engine.decompress_state(
+                        row.state_blob,
+                        expected_character_id=aid,
+                        expected_session_id=session_id,
+                    )
                     dynamic_parts.append(
                         state_engine.build_dynamic_prompt_block(dynamic_state, persona.name)
                     )
@@ -156,7 +177,10 @@ class PromptService:
         for wid in wb_ids:
             for entry in self._repos.world_entries.get_by_worldbook(wid):
                 if entry.enabled:
-                    wb_blocks.append(PromptBlock.create("worldbook", entry.content, source_id=entry.id))
+                    wb_blocks.append(PromptBlock.create(
+                        "worldbook", entry.content, source_id=entry.id,
+                        source_category=entry.category or None,
+                    ))
         # DB에서 이미 priority desc, title asc 정렬되어 반환됨 (WorldEntryRepository)
 
         # Lorebook 매칭

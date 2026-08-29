@@ -118,6 +118,16 @@ class ModelCacheRepository(BaseRepository):
             )
             return list(session.execute(stmt).scalars().all())
 
+    def get_by_provider_model(
+        self, provider_profile_id: str, model_id: str,
+    ) -> ModelCacheRow | None:
+        with self._get_session() as session:
+            stmt = select(ModelCacheRow).where(
+                ModelCacheRow.provider_profile_id == provider_profile_id,
+                ModelCacheRow.model_id == model_id,
+            )
+            return session.execute(stmt).scalars().first()
+
     def upsert(self, row: ModelCacheRow) -> ModelCacheRow:
         """모델 캐시를 삽입하거나 업데이트한다."""
         with self._get_session() as session:
@@ -142,6 +152,22 @@ class ModelCacheRepository(BaseRepository):
                 session.delete(row)
             session.commit()
             return count
+
+    def replace_for_provider(
+        self, provider_profile_id: str, rows: list[ModelCacheRow],
+    ) -> list[ModelCacheRow]:
+        """Provider cache 전체를 한 transaction으로 교체한다."""
+        if any(row.provider_profile_id != provider_profile_id for row in rows):
+            raise ValueError("ModelCache provider identity가 일치하지 않습니다.")
+        with self._get_session() as session:
+            session.execute(delete(ModelCacheRow).where(
+                ModelCacheRow.provider_profile_id == provider_profile_id,
+            ))
+            session.add_all(rows)
+            session.commit()
+            for row in rows:
+                session.refresh(row)
+            return rows
 
 
 class ModelProfileRepository(BaseRepository):
@@ -410,9 +436,15 @@ class ChatSessionRepository(BaseRepository):
             session.refresh(merged)
             return merged
 
-    def create_with_scene(self, row: ChatSessionRow, state: SceneState) -> ChatSessionRow:
-        """ChatSession과 revision 1 SceneState를 하나의 transaction으로 생성한다."""
+    def create_with_scene(
+        self,
+        row: ChatSessionRow,
+        state: SceneState,
+        dynamic_states: list[DynamicCharacterState] | None = None,
+    ) -> ChatSessionRow:
+        """ChatSession, SceneState와 selected character state를 원자적으로 생성한다."""
         from chitchat.services.state_codec import encode_scene_state
+        from chitchat.services.dynamic_state_engine import DynamicStateEngine
 
         with self._get_session() as session:
             session.add(row)
@@ -424,6 +456,19 @@ class ChatSessionRepository(BaseRepository):
                 updated_turn=0,
                 updated_at=state.updated_at_iso,
             ))
+            engine = DynamicStateEngine()
+            for dynamic_state in dynamic_states or []:
+                if dynamic_state.session_id != row.id:
+                    raise ValueError("초기 DynamicState session identity가 일치하지 않습니다.")
+                session.add(DynamicStateRow(
+                    id=new_id("state_"),
+                    character_id=dynamic_state.character_id,
+                    session_id=dynamic_state.session_id,
+                    state_blob=engine.compress_state(dynamic_state),
+                    version=dynamic_state.version,
+                    turn_count=dynamic_state.turn_count,
+                    updated_at=dynamic_state.updated_at_iso,
+                ))
             session.commit()
             session.refresh(row)
             return row
@@ -673,6 +718,20 @@ class RepositoryRegistry:
         self.scene_states = SceneStateRepository(session_factory)
         self.turn_results = TurnResultRepository(session_factory)
 
+    @staticmethod
+    def _validate_turn_attribution(session: Session, turn_result: TurnResult) -> None:
+        user_message = session.get(ChatMessageRow, turn_result.user_message_id)
+        assistant_message = session.get(ChatMessageRow, turn_result.assistant_message_id)
+        if (
+            user_message is None
+            or assistant_message is None
+            or user_message.session_id != turn_result.session_id
+            or assistant_message.session_id != turn_result.session_id
+            or user_message.role != "user"
+            or assistant_message.role != "assistant"
+        ):
+            raise ValueError("TurnResult message/session attribution이 일치하지 않습니다.")
+
     def apply_post_turn_result(
         self,
         *,
@@ -694,6 +753,7 @@ class RepositoryRegistry:
 
         with session_factory() as session:
             try:
+                self._validate_turn_attribution(session, turn_result)
                 # 1. TurnResult 저장
                 # 동일한 assistant_message_id에 대해 이미 결과가 있으면 충돌 거부
                 existing_tr = session.execute(
@@ -731,6 +791,8 @@ class RepositoryRegistry:
 
                 # 2. SceneState 업데이트 (next_scene_state가 주어지면)
                 if next_scene_state is not None:
+                    if next_scene_state.session_id != turn_result.session_id:
+                        raise ValueError("next SceneState session identity가 일치하지 않습니다.")
                     if scene_row is None:
                         raise ValueError(f"세션 '{turn_result.session_id}' 에 해당하는 SceneState가 존재하지 않습니다.")
 
@@ -753,6 +815,8 @@ class RepositoryRegistry:
 
                 # 3. DynamicState 업데이트 (dynamic_state_updates 리스트가 주어지면)
                 for ds_update in dynamic_state_updates:
+                    if ds_update.session_id != turn_result.session_id:
+                        raise ValueError("DynamicState update session identity가 일치하지 않습니다.")
                     DynamicStateEngine().bound_live_state(ds_update)
                     stmt_ds = select(DynamicStateRow).where(
                         DynamicStateRow.character_id == ds_update.character_id,
@@ -816,6 +880,7 @@ class RepositoryRegistry:
             raise ValueError("failed TurnResult만 보상 기록할 수 있습니다.")
         session_factory = self.chat_sessions._session_factory
         with session_factory() as session:
+            self._validate_turn_attribution(session, turn_result)
             exists = session.execute(select(TurnResultRow).where(
                 TurnResultRow.assistant_message_id == turn_result.assistant_message_id,
             )).scalars().first()
@@ -858,6 +923,16 @@ class DynamicStateRepository:
                 DynamicStateRow.session_id == session_id,
             )
             return session.execute(stmt).scalars().first()
+
+    def get_all_by_session(self, session_id: str) -> list[DynamicStateRow]:
+        """세션의 모든 character state를 deterministic character 순서로 반환한다."""
+        with self._get_session() as session:
+            stmt = (
+                select(DynamicStateRow)
+                .where(DynamicStateRow.session_id == session_id)
+                .order_by(DynamicStateRow.character_id)
+            )
+            return list(session.execute(stmt).scalars().all())
 
     def get_by_character_session(
         self, character_id: str, session_id: str,

@@ -269,7 +269,8 @@ class TestStaleSecretUpgradePolicy:
         await svc.start_stream("session_id", MagicMock(), MagicMock(), on_error_mock)
         on_error_mock.assert_called_once()
         err_msg = on_error_mock.call_args[0][0]
-        assert "보안 저장소 업그레이드" in err_msg
+        assert err_msg == "Provider API Key 설정을 확인해주세요."
+        assert "KeyStoreError" not in err_msg
 
         # [v1.2.0 변경] 동적 상태/장면 상태 통합 분석 단계에서 KeyStoreError 발생 시 fallback 처리 검증
         user_msg = MagicMock()

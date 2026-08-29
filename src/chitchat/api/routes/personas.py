@@ -3,7 +3,7 @@
 #
 # [v1.0.0 Phase 6 변경사항]
 # - Vibe Fill 스텁 → VibeFillService 실제 AI 생성 연결
-# - 생성 결과를 PersonaCardRepository에 자동 저장
+# - 생성 결과는 draft로 반환하고 명시적 승인 후 canonical 저장
 # - Provider/Model 선택을 요청에 포함
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from chitchat.api.dependencies import get_profile_service, get_repos, get_vibe_fill_service
 from chitchat.db.repositories import RepositoryRegistry
+from chitchat.domain.vibe_fill import parse_vibe_response
 from chitchat.services.profile_service import ProfileService
 
 logger = logging.getLogger(__name__)
@@ -56,11 +57,13 @@ def _persona_metadata(row: Any) -> tuple[str, str, str, str, str]:
 # --- 요청/응답 스키마 ---
 
 class VibeFillRequest(BaseModel):
-    """Vibe Fill 요청 — 바이브 텍스트로 9섹션 페르소나를 자동 생성한다."""
+    """Vibe Fill 요청 — 바이브 텍스트로 strict Persona draft를 생성한다."""
     vibe_text: str = Field(min_length=2, max_length=2000, description="캐릭터 바이브 텍스트")
     provider_profile_id: str = Field(description="사용할 Provider 프로필 ID")
     model_id: str = Field(description="사용할 모델 ID")
-    output_language: str = Field(default="ko", description="출력 언어 (ko, en)")
+    output_language: str | None = Field(
+        default=None, pattern="^(ko|en)$", description="출력 언어; 생략 시 global preference",
+    )
 
 
 class PersonaListItem(BaseModel):
@@ -77,7 +80,7 @@ class PersonaListItem(BaseModel):
 
 class PersonaSummaryResponse(BaseModel):
     """페르소나 요약 응답 (Vibe Fill 결과 미리보기)."""
-    id: str
+    id: str | None = None
     name: str
     age: str
     gender: str
@@ -85,6 +88,28 @@ class PersonaSummaryResponse(BaseModel):
     core_tension: str
     interpretation: str
     realism_level: str
+    persona_json: dict[str, Any]
+
+
+class PersonaSaveRequest(BaseModel):
+    """검토가 끝난 strict Persona draft 저장 요청."""
+    name: str = Field(min_length=1, max_length=80)
+    persona_json: dict[str, Any]
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_strict_source(self) -> "PersonaSaveRequest":
+        data = json.loads(json.dumps(self.persona_json, ensure_ascii=False))
+        fixed = data.get("fixed_canon")
+        identity = fixed.get("identity") if isinstance(fixed, dict) else None
+        if not isinstance(identity, dict):
+            raise ValueError("fixed_canon.identity가 필요합니다.")
+        identity["name"] = self.name
+        parsed = parse_vibe_response(json.dumps(data, ensure_ascii=False))
+        if not parsed.success:
+            raise ValueError(parsed.error)
+        self.persona_json = parsed.persona_data
+        return self
 
 
 class PersonaDetailResponse(BaseModel):
@@ -153,19 +178,15 @@ async def get_persona(
 async def vibe_fill(
     body: VibeFillRequest,
     vibe_fill_service: Any = Depends(get_vibe_fill_service),
-    profile_service: ProfileService = Depends(get_profile_service),
 ) -> PersonaSummaryResponse:
-    """바이브 텍스트로 9섹션 페르소나를 자동 생성한다.
-
-    [v1.0.0 Phase 6] VibeFillService를 호출하여 실제 AI가 캐릭터를 생성하고,
-    결과를 canonical AIPersona에 저장하고 9섹션 원문 JSON을 함께 보존한다.
-    """
+    """바이브 텍스트로 저장되지 않은 strict Persona draft를 생성한다."""
 
     # AI를 호출하여 페르소나 생성
     result = await vibe_fill_service.generate_persona(
         vibe_text=body.vibe_text,
         provider_profile_id=body.provider_profile_id,
         model_id=body.model_id,
+        output_language=body.output_language,
     )
 
     if not result.success:
@@ -185,21 +206,45 @@ async def vibe_fill(
     interpretation = gen_summary.get("interpretation", "")
     realism_level = gen_summary.get("realism_level", "grounded")
 
-    fixed_appearance = fixed_canon.get("appearance", {})
-    fixed_living = fixed_canon.get("living", {})
-    fixed_skills = fixed_canon.get("skills", {})
-    core_dynamic = data.get("core_dynamic", {})
-    social_model = data.get("social_model", {})
-    habits = data.get("habits", {})
-    row = profile_service.save_ai_persona(
+    return PersonaSummaryResponse(
+        id=None,
         name=name,
-        role_name=str(occupation or name),
-        personality=_json_text(core_dynamic) or str(core_tension or "캐릭터 설정"),
-        speaking_style=_json_text(habits.get("speech")) or _json_text(fixed_appearance.get("voice")) or "자연스러운 말투",
-        goals=_json_text(core_dynamic.get("core_wants")),
-        restrictions=_json_text(data.get("response_rules")),
         age=str(age),
         gender=str(gender),
+        occupation=str(occupation),
+        core_tension=str(core_tension),
+        interpretation=str(interpretation),
+        realism_level=str(realism_level),
+        persona_json=data,
+    )
+
+
+def _save_persona(
+    body: PersonaSaveRequest,
+    profile_service: ProfileService,
+    *,
+    existing_id: str | None = None,
+) -> Any:
+    data = body.persona_json
+    fixed_canon = data["fixed_canon"]
+    identity = fixed_canon["identity"]
+    fixed_appearance = fixed_canon["appearance"]
+    fixed_living = fixed_canon["living"]
+    fixed_skills = fixed_canon["skills"]
+    core_dynamic = data["core_dynamic"]
+    social_model = data["social_model"]
+    habits = data["habits"]
+    return profile_service.save_ai_persona(
+        name=body.name,
+        role_name=str(identity.get("occupation", "")),
+        personality=_json_text(core_dynamic),
+        speaking_style=_json_text(habits.get("speech")) or _json_text(fixed_appearance.get("voice")),
+        goals=_json_text(core_dynamic.get("core_wants")),
+        restrictions=_json_text(data["response_rules"]),
+        enabled=body.enabled,
+        existing_id=existing_id,
+        age=str(identity.get("age", "")),
+        gender=str(identity.get("gender", "")),
         appearance=_json_text(fixed_appearance),
         backstory=_json_text(fixed_living),
         relationships=_json_text(social_model),
@@ -208,17 +253,21 @@ async def vibe_fill(
         weaknesses=_json_text(core_dynamic.get("core_fears") or fixed_skills.get("weak_areas")),
         source_persona_json=json.dumps(data, ensure_ascii=False),
     )
-    logger.info("canonical AIPersona 저장: %s (%s)", name, row.id)
 
-    return PersonaSummaryResponse(
-        id=row.id,
-        name=name,
-        age=str(age),
-        gender=str(gender),
-        occupation=str(occupation),
-        core_tension=str(core_tension),
-        interpretation=str(interpretation),
-        realism_level=str(realism_level),
+
+@router.post("/personas", status_code=201)
+async def create_persona(
+    body: PersonaSaveRequest,
+    profile_service: ProfileService = Depends(get_profile_service),
+) -> PersonaDetailResponse:
+    """사용자가 승인한 strict Persona draft를 canonical row로 저장한다."""
+    saved = _save_persona(body, profile_service)
+    summary = body.persona_json["generation_summary"]
+    return PersonaDetailResponse(
+        id=saved.id, name=saved.name, age=saved.age, gender=saved.gender,
+        occupation=saved.role_name, core_tension=str(summary["core_tension"]),
+        realism_level=str(summary["realism_level"]), enabled=bool(saved.enabled),
+        persona_json=body.persona_json, created_at="", updated_at="",
     )
 
 
@@ -239,18 +288,9 @@ async def delete_persona(
 
 # ━━━ 페르소나 수동 편집 ━━━
 
-class PersonaUpdateRequest(BaseModel):
+class PersonaUpdateRequest(PersonaSaveRequest):
     """[v1.1.0] 페르소나 수정 요청 — 이름, persona_json, 활성 상태를 수정한다."""
-    name: str = Field(min_length=1, max_length=80)
-    persona_json: dict[str, Any] = Field(default_factory=dict)
-    enabled: bool = True
-
-    @model_validator(mode="after")
-    def validate_source_size(self) -> "PersonaUpdateRequest":
-        size = len(json.dumps(self.persona_json, ensure_ascii=False).encode("utf-8"))
-        if size > 256 * 1024:
-            raise ValueError("persona_json은 UTF-8 256 KiB를 초과할 수 없습니다.")
-        return self
+    pass
 
 
 @router.put("/personas/{persona_id}")
@@ -268,44 +308,10 @@ async def update_persona(
     if not existing:
         raise HTTPException(status_code=404, detail="페르소나를 찾을 수 없습니다")
 
-    # persona_json에서 메타데이터 추출
     data = body.persona_json
     gen_summary = data.get("generation_summary", {})
-    fixed_canon = data.get("fixed_canon", {})
-    identity = fixed_canon.get("identity", {})
-    fixed_appearance = fixed_canon.get("appearance", {})
-    fixed_living = fixed_canon.get("living", {})
-    fixed_skills = fixed_canon.get("skills", {})
-    core_dynamic = data.get("core_dynamic", {})
-    social_model = data.get("social_model", {})
-    habits = data.get("habits", {})
 
-    saved = profile_service.save_ai_persona(
-        name=body.name,
-        role_name=str(identity.get("occupation", existing.role_name)),
-        personality=_json_text(core_dynamic) or existing.personality,
-        speaking_style=(
-            _json_text(habits.get("speech"))
-            or _json_text(fixed_appearance.get("voice"))
-            or existing.speaking_style
-        ),
-        goals=_json_text(core_dynamic.get("core_wants")) or existing.goals,
-        restrictions=_json_text(data.get("response_rules")) or existing.restrictions,
-        enabled=body.enabled,
-        existing_id=existing.id,
-        age=str(identity.get("age", existing.age)),
-        gender=str(identity.get("gender", existing.gender)),
-        appearance=_json_text(fixed_appearance) or existing.appearance,
-        backstory=_json_text(fixed_living) or existing.backstory,
-        relationships=_json_text(social_model) or existing.relationships,
-        skills=_json_text(fixed_skills.get("main_skills") or fixed_skills) or existing.skills,
-        interests=_json_text(fixed_skills.get("hobbies")) or existing.interests,
-        weaknesses=(
-            _json_text(core_dynamic.get("core_fears") or fixed_skills.get("weak_areas"))
-            or existing.weaknesses
-        ),
-        source_persona_json=json.dumps(data, ensure_ascii=False),
-    )
+    saved = _save_persona(body, profile_service, existing_id=existing.id)
     logger.info("페르소나 수정: %s (%s)", saved.name, saved.id)
 
     try:

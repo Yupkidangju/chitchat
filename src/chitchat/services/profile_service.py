@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 from datetime import datetime, timezone
 
@@ -23,6 +24,7 @@ from chitchat.db.models import (
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.domain.ids import new_id
 from chitchat.domain.prompt_order import normalize_prompt_order
+from chitchat.domain.provider_contracts import ModelGenerationSettings
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,11 @@ class ProfileService:
 
     def __init__(self, repos: RepositoryRegistry) -> None:
         self._repos = repos
+
+    @staticmethod
+    def _ensure_utf8(value: str, limit: int, field: str) -> None:
+        if len(value.encode("utf-8")) > limit:
+            raise ValueError(f"{field}는 UTF-8 {limit} bytes를 초과할 수 없습니다.")
 
     # --- UserPersona ---
 
@@ -54,6 +61,11 @@ class ProfileService:
         enabled: bool = True,
         existing_id: str | None = None,
     ) -> UserPersonaRow:
+        for field, value, limit in (
+            ("name", name, 320), ("description", description, 12_000),
+            ("speaking_style", speaking_style, 6_000), ("boundaries", boundaries, 12_000),
+        ):
+            self._ensure_utf8(value, limit, field)
         row = UserPersonaRow(
             id=existing_id or new_id("up_"),
             name=name,
@@ -108,6 +120,7 @@ class ProfileService:
         weaknesses: str = "",
         source_persona_json: str = "{}",
     ) -> AIPersonaRow:
+        self._ensure_utf8(source_persona_json, 256 * 1024, "source_persona_json")
         row = AIPersonaRow(
             id=existing_id or new_id("ai_"),
             name=name,
@@ -195,6 +208,11 @@ class ProfileService:
         enabled: bool = True,
         existing_id: str | None = None,
     ) -> LoreEntryRow:
+        self._ensure_utf8(content, 16 * 1024, "LoreEntry.content")
+        if not 1 <= len(activation_keys) <= 16 or any(
+            not key.strip() or len(key) > 80 for key in activation_keys
+        ):
+            raise ValueError("LoreEntry activation_keys가 유효하지 않습니다.")
         row = LoreEntryRow(
             id=existing_id or new_id("le_"),
             lorebook_id=lorebook_id,
@@ -255,14 +273,17 @@ class ProfileService:
         worldbook_id: str,
         title: str,
         content: str,
+        category: str = "",
         priority: int = 100,
         enabled: bool = True,
         existing_id: str | None = None,
     ) -> WorldEntryRow:
+        self._ensure_utf8(content, 16 * 1024, "WorldEntry.content")
         row = WorldEntryRow(
             id=existing_id or new_id("we_"),
             worldbook_id=worldbook_id,
             title=title,
+            category=category,
             content=content,
             priority=priority,
             enabled=int(enabled),
@@ -270,6 +291,90 @@ class ProfileService:
         saved = self._repos.world_entries.upsert(row)
         logger.info("WorldEntry 저장: %s", saved.title)
         return saved
+
+    def save_lore_entries_batch(
+        self,
+        lorebook_id: str,
+        entries: list[dict[str, object]],
+        request_id: str,
+    ) -> list[LoreEntryRow]:
+        """승인된 Lore draft를 deterministic id로 원자적/idempotent 저장한다."""
+        if self._repos.lorebooks.get_by_id(lorebook_id) is None:
+            raise ValueError("Lorebook을 찾을 수 없습니다.")
+        sf = self._repos.lore_entries._session_factory
+        saved: list[LoreEntryRow] = []
+        with sf() as session:
+            for index, entry in enumerate(entries):
+                digest = hashlib.sha256(f"{request_id}:{index}".encode()).hexdigest()[:24]
+                row_id = f"le_{digest}"
+                existing = session.get(LoreEntryRow, row_id)
+                priority = entry["priority"]
+                if isinstance(priority, bool) or not isinstance(priority, int):
+                    raise ValueError("Lore priority가 유효하지 않습니다.")
+                candidate = LoreEntryRow(
+                    id=row_id, lorebook_id=lorebook_id, title=str(entry["title"]),
+                    activation_keys_json=json.dumps(entry["activation_keys"], ensure_ascii=False),
+                    content=str(entry["content"]), priority=priority, enabled=1,
+                )
+                if existing is not None:
+                    if (
+                        existing.lorebook_id != candidate.lorebook_id
+                        or existing.title != candidate.title
+                        or existing.activation_keys_json != candidate.activation_keys_json
+                        or existing.content != candidate.content
+                        or existing.priority != candidate.priority
+                    ):
+                        raise ValueError("request_id가 다른 Lore batch payload에 재사용됐습니다.")
+                    saved.append(existing)
+                else:
+                    session.add(candidate)
+                    saved.append(candidate)
+            session.commit()
+            for row in saved:
+                session.refresh(row)
+            return saved
+
+    def save_world_entries_batch(
+        self,
+        worldbook_id: str,
+        entries: list[dict[str, object]],
+        request_id: str,
+    ) -> list[WorldEntryRow]:
+        """승인된 World draft를 category와 함께 원자적/idempotent 저장한다."""
+        if self._repos.worldbooks.get_by_id(worldbook_id) is None:
+            raise ValueError("Worldbook을 찾을 수 없습니다.")
+        sf = self._repos.world_entries._session_factory
+        saved: list[WorldEntryRow] = []
+        with sf() as session:
+            for index, entry in enumerate(entries):
+                digest = hashlib.sha256(f"{request_id}:{index}".encode()).hexdigest()[:24]
+                row_id = f"we_{digest}"
+                existing = session.get(WorldEntryRow, row_id)
+                priority = entry["priority"]
+                if isinstance(priority, bool) or not isinstance(priority, int):
+                    raise ValueError("World priority가 유효하지 않습니다.")
+                candidate = WorldEntryRow(
+                    id=row_id, worldbook_id=worldbook_id, title=str(entry["title"]),
+                    category=str(entry["category"]), content=str(entry["content"]),
+                    priority=priority, enabled=1,
+                )
+                if existing is not None:
+                    if (
+                        existing.worldbook_id != candidate.worldbook_id
+                        or existing.title != candidate.title
+                        or existing.category != candidate.category
+                        or existing.content != candidate.content
+                        or existing.priority != candidate.priority
+                    ):
+                        raise ValueError("request_id가 다른 World batch payload에 재사용됐습니다.")
+                    saved.append(existing)
+                else:
+                    session.add(candidate)
+                    saved.append(candidate)
+            session.commit()
+            for row in saved:
+                session.refresh(row)
+            return saved
 
     def delete_world_entry(self, id_: str) -> bool:
         return self._repos.world_entries.delete_by_id(id_)
@@ -290,6 +395,31 @@ class ProfileService:
         settings_json: str,
         existing_id: str | None = None,
     ) -> ModelProfileRow:
+        provider = self._repos.providers.get_by_id(provider_profile_id)
+        if provider is None or not provider.enabled:
+            raise ValueError("활성 Provider를 찾을 수 없습니다.")
+        capability = self._repos.model_cache.get_by_provider_model(
+            provider_profile_id, model_id,
+        )
+        if capability is None:
+            raise ValueError("모델 capability cache가 없습니다. 연결 테스트 후 모델을 다시 가져오세요.")
+        try:
+            fetched_at = datetime.fromisoformat(capability.fetched_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("모델 capability cache 시각이 유효하지 않습니다.") from exc
+        if (datetime.now(timezone.utc) - fetched_at.astimezone(timezone.utc)).total_seconds() > 86400:
+            raise ValueError("모델 capability cache가 만료됐습니다. 모델을 다시 가져오세요.")
+        try:
+            raw_settings = json.loads(settings_json)
+            settings = ModelGenerationSettings.model_validate(raw_settings)
+        except Exception as exc:
+            raise ValueError("모델 generation settings가 유효하지 않습니다.") from exc
+        supported = set(json.loads(capability.supported_parameters_json))
+        unsupported = set(settings.model_dump(exclude_unset=True)) - supported
+        if unsupported:
+            raise ValueError(f"모델이 지원하지 않는 설정입니다: {sorted(unsupported)}")
+        if capability.max_output_tokens is not None and settings.max_output_tokens > capability.max_output_tokens:
+            raise ValueError("max_output_tokens가 model capability를 초과합니다.")
         now = datetime.now(timezone.utc).isoformat()
         row = ModelProfileRow(
             id=existing_id or new_id("mp_"),
@@ -336,6 +466,22 @@ class ProfileService:
         system_base: str,
         existing_id: str | None = None,
     ) -> ChatProfileRow:
+        self._ensure_utf8(system_base, 64 * 1024, "ChatProfile.system_base")
+        model_profile = self._repos.model_profiles.get_by_id(model_profile_id)
+        if model_profile is None:
+            raise ValueError("ModelProfile을 찾을 수 없습니다.")
+        if not 1 <= len(ai_persona_ids) <= 5 or len(set(ai_persona_ids)) != len(ai_persona_ids):
+            raise ValueError("ChatProfile은 중복 없는 활성 AIPersona 1~5개가 필요합니다.")
+        for persona_id in ai_persona_ids:
+            persona = self._repos.ai_personas.get_by_id(persona_id)
+            if persona is None or not persona.enabled:
+                raise ValueError(f"활성 AIPersona를 찾을 수 없습니다: {persona_id}")
+        for lorebook_id in lorebook_ids:
+            if self._repos.lorebooks.get_by_id(lorebook_id) is None:
+                raise ValueError(f"Lorebook을 찾을 수 없습니다: {lorebook_id}")
+        for worldbook_id in worldbook_ids:
+            if self._repos.worldbooks.get_by_id(worldbook_id) is None:
+                raise ValueError(f"Worldbook을 찾을 수 없습니다: {worldbook_id}")
         now = datetime.now(timezone.utc).isoformat()
         try:
             raw_prompt_order = json.loads(prompt_order_json)

@@ -7,11 +7,12 @@
 // - 엔트리 편집 모달: 제목, 키워드, 내용, 우선순위 필드 수정
 
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, populateModelSelect, showToast } from '../api.js';
+import { activateDialog, closeDialog } from '../dialog.js';
 
 /**
  * 로어북 페이지를 렌더링한다.
  */
-export async function renderLorebooks(container) {
+export async function renderLorebooks(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
@@ -26,7 +27,8 @@ export async function renderLorebooks(container) {
     <div id="lb-modal" class="modal" style="display: none;"></div>
   `;
 
-  await loadLorebooks();
+  await loadLorebooks(signal);
+  if (signal?.aborted) return;
 
   document.getElementById('btn-add-lorebook').addEventListener('click', () => {
     showLorebookCreateModal();
@@ -47,33 +49,43 @@ export async function renderLorebooks(container) {
       case 'showLoreEntryEditModal': { apiGet(`/lorebooks/entries/${actionId}`).then(e => showLoreEntryEditModal(e)).catch(() => {}) }; break;
       case 'closeModal': {
         const mid = el.dataset.modalId;
-        if (mid) { const modal = document.getElementById(mid); if (modal) modal.style.display = 'none'; }
+        if (mid) { const modal = document.getElementById(mid); if (modal) closeDialog(modal); }
         break;
       }
     }
-  });
+  }, { signal });
 }
 
-async function loadLorebooks() {
+async function loadLorebooks(signal) {
   const listEl = document.getElementById('lorebook-list');
   try {
-    const books = await apiGet('/lorebooks');
+    const books = await apiGet('/lorebooks', { signal });
+    if (signal?.aborted) return;
     if (books.length === 0) {
       listEl.innerHTML = '<div style="text-align: center; padding: 2rem; color: var(--text-secondary);"><p>로어북이 없습니다</p></div>';
       return;
     }
     listEl.innerHTML = books.map(b => `
-      <div class="profile-card" data-id="${b.id}">
-        <div class="profile-info" style="cursor: pointer;" data-action="showLoreEntries" data-id="${b.id}" data-extra1="${escapeHtml(b.name)}">
+      <div class="profile-card">
+        <div class="profile-info" style="cursor: pointer;" data-action="showLoreEntries">
           <strong>${escapeHtml(b.name)}</strong>
           <span class="text-secondary" style="font-size: 0.8rem;">${escapeHtml(b.description || '설명 없음')}</span>
         </div>
         <div class="profile-actions">
-          <button class="btn btn-sm btn-danger" data-action="deleteLorebook" data-id="${b.id}">삭제</button>
+          <button class="btn btn-sm btn-danger" data-action="deleteLorebook">삭제</button>
         </div>
       </div>
     `).join('');
+    listEl.querySelectorAll('.profile-card').forEach((card, index) => {
+      const book = books[index];
+      card.dataset.id = book.id;
+      const info = card.querySelector('[data-action="showLoreEntries"]');
+      info.dataset.id = book.id;
+      info.dataset.extra1 = book.name;
+      card.querySelector('[data-action="deleteLorebook"]').dataset.id = book.id;
+    });
   } catch (err) {
+    if (err.name === 'AbortError') return;
     showToast(`로드 실패: ${err.message}`, 'error', 5000);
     listEl.innerHTML = '<p class="session-empty">데이터를 불러올 수 없습니다</p>';
   }
@@ -101,6 +113,7 @@ function showLorebookCreateModal() {
       </form>
     </div>
   `;
+  activateDialog(modal, { initialFocus: '#lb-name', label: 'Lorebook 생성' });
   document.getElementById('lb-create-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -108,7 +121,7 @@ function showLorebookCreateModal() {
         name: document.getElementById('lb-name').value,
         description: document.getElementById('lb-desc').value,
       });
-      modal.style.display = 'none';
+      closeDialog(modal);
       await loadLorebooks();
     } catch (err) { showToast(`오류: ${err.message}`, 'error', 5000); }
   });
@@ -139,8 +152,8 @@ async function showLoreEntries(lorebookId, bookName) {
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
         <h3 class="card-title" style="margin: 0;">📝 ${escapeHtml(bookName)} 항목</h3>
         <div style="display: flex; gap: 0.5rem;">
-          <button class="btn btn-primary btn-sm" data-action="showLoreVibeFillModal" data-id="${lorebookId}" data-extra1="${escapeHtml(bookName)}">✨ AI 생성</button>
-          <button class="btn btn-sm" data-action="showLoreEntryForm" data-id="${lorebookId}">+ 수동 추가</button>
+          <button class="btn btn-primary btn-sm" data-action="showLoreVibeFillModal">✨ AI 생성</button>
+          <button class="btn btn-sm" data-action="showLoreEntryForm">+ 수동 추가</button>
         </div>
       </div>
     `;
@@ -153,13 +166,25 @@ async function showLoreEntries(lorebookId, bookName) {
           <div><strong>${escapeHtml(e.title)}</strong> <span class="text-secondary">[${escapeHtml(e.activation_keys.join(', '))}]</span></div>
           <div class="text-secondary" style="font-size: 0.8rem; margin: 0.25rem 0;">${escapeHtml(e.content.substring(0, 120))}${e.content.length > 120 ? '...' : ''}</div>
           <div style="display: flex; gap: 0.5rem; margin-top: 0.25rem;">
-            <button class="btn btn-sm" data-action="showLoreEntryEditModal" data-id="${e.id}">편집</button>
-            <button class="btn btn-sm btn-danger" data-action="deleteLoreEntry" data-id="${e.id}" data-extra1="${lorebookId}" data-extra2="${escapeHtml(bookName)}">삭제</button>
+            <button class="btn btn-sm" data-action="showLoreEntryEditModal">편집</button>
+            <button class="btn btn-sm btn-danger" data-action="deleteLoreEntry">삭제</button>
           </div>
         </div>
       `).join('');
     }
     detail.innerHTML = html;
+    const vibeButton = detail.querySelector('[data-action="showLoreVibeFillModal"]');
+    vibeButton.dataset.id = lorebookId;
+    vibeButton.dataset.extra1 = bookName;
+    detail.querySelector('[data-action="showLoreEntryForm"]').dataset.id = lorebookId;
+    detail.querySelectorAll('.entry-item').forEach((item, index) => {
+      const entry = entries[index];
+      item.querySelector('[data-action="showLoreEntryEditModal"]').dataset.id = entry.id;
+      const remove = item.querySelector('[data-action="deleteLoreEntry"]');
+      remove.dataset.id = entry.id;
+      remove.dataset.extra1 = lorebookId;
+      remove.dataset.extra2 = bookName;
+    });
   } catch (err) {
     showToast(`로드 실패: ${err.message}`, 'error', 5000);
     detail.innerHTML = '<p class="session-empty">데이터를 불러올 수 없습니다</p>';
@@ -186,6 +211,7 @@ function showLoreEntryForm(lorebookId) {
       </form>
     </div>
   `;
+  activateDialog(modal, { initialFocus: '#le-title', label: 'Lore entry 생성' });
   document.getElementById('le-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const keys = document.getElementById('le-keys').value.split(',').map(k => k.trim()).filter(Boolean);
@@ -197,7 +223,7 @@ function showLoreEntryForm(lorebookId) {
         priority: parseInt(document.getElementById('le-priority').value),
         enabled: true,
       });
-      modal.style.display = 'none';
+      closeDialog(modal);
       await showLoreEntries(lorebookId, '로어북');
     } catch (err) { showToast(`오류: ${err.message}`, 'error', 5000); }
   });
@@ -218,23 +244,23 @@ function showLoreEntryEditModal(entry) {
       <form id="le-edit-form">
         <div class="form-group">
           <label>제목</label>
-          <input type="text" id="le-edit-title" class="input" value="${escapeHtml(entry.title)}" required>
+          <input type="text" id="le-edit-title" class="input" required>
         </div>
         <div class="form-group">
           <label>활성화 키워드 (쉼표 구분)</label>
-          <input type="text" id="le-edit-keys" class="input" value="${escapeHtml(entry.activation_keys.join(', '))}">
+          <input type="text" id="le-edit-keys" class="input">
         </div>
         <div class="form-group">
           <label>내용</label>
-          <textarea id="le-edit-content" class="input" rows="6">${escapeHtml(entry.content)}</textarea>
+          <textarea id="le-edit-content" class="input" rows="6"></textarea>
         </div>
         <div class="form-group">
           <label>우선순위</label>
-          <input type="number" id="le-edit-priority" class="input" value="${entry.priority}" min="0" max="1000">
+          <input type="number" id="le-edit-priority" class="input" min="0" max="1000">
         </div>
         <div class="form-group">
           <label style="display: flex; align-items: center; gap: 0.5rem;">
-            <input type="checkbox" id="le-edit-enabled" ${entry.enabled ? 'checked' : ''}>
+            <input type="checkbox" id="le-edit-enabled">
             활성화
           </label>
         </div>
@@ -245,6 +271,12 @@ function showLoreEntryEditModal(entry) {
       </form>
     </div>
   `;
+  document.getElementById('le-edit-title').value = entry.title;
+  document.getElementById('le-edit-keys').value = entry.activation_keys.join(', ');
+  document.getElementById('le-edit-content').value = entry.content;
+  document.getElementById('le-edit-priority').value = String(entry.priority);
+  document.getElementById('le-edit-enabled').checked = Boolean(entry.enabled);
+  activateDialog(modal, { initialFocus: '#le-edit-title', label: 'Lore entry 편집' });
   document.getElementById('le-edit-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const keys = document.getElementById('le-edit-keys').value.split(',').map(k => k.trim()).filter(Boolean);
@@ -256,7 +288,7 @@ function showLoreEntryEditModal(entry) {
         priority: parseInt(document.getElementById('le-edit-priority').value),
         enabled: document.getElementById('le-edit-enabled').checked,
       });
-      modal.style.display = 'none';
+      closeDialog(modal);
       showToast('항목이 수정되었습니다.', 'success');
       await showLoreEntries(entry.lorebook_id, '로어북');
     } catch (err) { showToast(`수정 실패: ${err.message}`, 'error', 5000); }
@@ -291,22 +323,6 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
     }
 
     // 모달 UI 구성
-    let personaCheckboxes = '';
-    if (personas.length === 0) {
-      personaCheckboxes = '<p class="text-secondary" style="font-size: 0.85rem;">페르소나가 없습니다. 먼저 캐릭터를 생성하세요.</p>';
-    } else {
-      personaCheckboxes = personas.map(p => `
-        <label style="display: flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0; cursor: pointer;">
-          <input type="checkbox" class="lore-vf-persona" value="${p.id}">
-          <span><strong>${escapeHtml(p.name)}</strong> <span class="text-secondary">${escapeHtml(p.occupation || '')}</span></span>
-        </label>
-      `).join('');
-    }
-
-    let providerOptions = providers.map(p =>
-      `<option value="${p.id}">${escapeHtml(p.name)} (${p.provider_kind})</option>`
-    ).join('');
-
     modal.innerHTML = `
       <div class="modal-content card" style="max-width: 650px;">
         <h3 class="card-title">✨ AI 로어 엔트리 생성</h3>
@@ -317,7 +333,7 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
           <div class="form-group">
             <label>참조 캐릭터 (선택, 복수 가능)</label>
             <div style="max-height: 150px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem;">
-              ${personaCheckboxes}
+              <div id="lore-vf-personas"></div>
             </div>
           </div>
           <div class="form-group">
@@ -329,9 +345,7 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
             <div class="form-group">
               <label>Provider</label>
-              <select id="lore-vf-provider" class="input">
-                ${providerOptions}
-              </select>
+              <select id="lore-vf-provider" class="input"></select>
             </div>
             <div class="form-group">
               <label>Model</label>
@@ -348,9 +362,23 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
         <div id="lore-vf-result" style="margin-top: 1rem; display: none;"></div>
       </div>
     `;
+    activateDialog(modal, { initialFocus: '#lore-vf-text', label: 'Lore Vibe draft 생성' });
 
     // Provider 변경 시 Model 목록 갱신
     const provSelect = document.getElementById('lore-vf-provider');
+    const personaContainer = document.getElementById('lore-vf-personas');
+    if (!personas.length) personaContainer.textContent = '페르소나가 없습니다. 먼저 캐릭터를 생성하세요.';
+    for (const persona of personas) {
+      const label = document.createElement('label');
+      const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
+      checkbox.className = 'lore-vf-persona'; checkbox.value = persona.id;
+      label.append(checkbox, document.createTextNode(` ${persona.name} ${persona.occupation || ''}`));
+      personaContainer.appendChild(label);
+    }
+    for (const provider of providers) {
+      const option = document.createElement('option'); option.value = provider.id;
+      option.textContent = `${provider.name} (${provider.provider_kind})`; provSelect.appendChild(option);
+    }
     const modelSelect = document.getElementById('lore-vf-model');
     const updateModels = () => {
       const models = providerModels[provSelect.value] || [];
@@ -373,7 +401,7 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
       submitBtn.textContent = '⏳ 생성 중...';
 
       try {
-        const entries = await apiPost(`/lorebooks/${lorebookId}/vibe-fill`, {
+        const draft = await apiPost(`/lorebooks/${lorebookId}/vibe-fill`, {
           vibe_text: vibeText,
           persona_ids: personaIds,
           provider_profile_id: provSelect.value,
@@ -384,9 +412,10 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
         resultEl.style.display = 'block';
         resultEl.innerHTML = `
           <div class="card" style="background: var(--surface-elevated);">
-            <h4>✅ ${entries.length}개 엔트리 생성 완료!</h4>
+            <h4>생성 draft ${draft.entries.length}개</h4>
+            <p class="text-secondary">검토 후 승인해야 저장됩니다.</p>
             <div style="max-height: 200px; overflow-y: auto;">
-              ${entries.map(e => `
+              ${draft.entries.map(e => `
                 <div style="padding: 0.5rem 0; border-bottom: 1px solid var(--border);">
                   <strong>${escapeHtml(e.title)}</strong>
                   <span class="text-secondary"> [${escapeHtml(e.activation_keys.join(', '))}]</span>
@@ -394,10 +423,20 @@ async function showLoreVibeFillModal(lorebookId, bookName) {
                 </div>
               `).join('')}
             </div>
+            <button type="button" class="btn btn-primary" id="lore-vf-approve">승인하고 모두 저장</button>
           </div>
         `;
-        showToast(`${entries.length}개 로어 엔트리가 생성되었습니다!`, 'success');
-        await showLoreEntries(lorebookId, bookName);
+        document.getElementById('lore-vf-approve').addEventListener('click', async () => {
+          try {
+            const saved = await apiPost(`/lorebooks/${lorebookId}/vibe-fill/approve`, {
+              request_id: crypto.randomUUID(), entries: draft.entries,
+            });
+            showToast(`${saved.length}개 로어 엔트리를 저장했습니다.`, 'success');
+            await showLoreEntries(lorebookId, bookName);
+            closeDialog(modal);
+          } catch (err) { showToast(`저장 실패: ${err.message}`, 'error', 5000); }
+        });
+        showToast('로어 draft가 생성되었습니다.', 'info');
       } catch (err) {
         showToast(`생성 실패: ${err.message}`, 'error', 5000);
       } finally {

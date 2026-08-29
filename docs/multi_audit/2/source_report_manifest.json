@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "run_directory": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2",
+  "reports": [
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_01_organic_contract.md",
+      "sha256": "85ee1332a6baa116ee7e93613a994ac66a1729635b60131250dcee086ac8ab8e",
+      "size": 41637,
+      "sealed_at_utc": "2026-08-28T15:49:34.242070+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_02_api_runtime.md",
+      "sha256": "91e28f4eea104f16d43f6abaed4b98afa9cc8888c8fc9a7126772f524443d7e3",
+      "size": 40179,
+      "sealed_at_utc": "2026-08-28T15:50:49.307169+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_02_api_runtime_supplement_1.md",
+      "sha256": "5f9aeff5f43b0bd59cd1dcac8644ac202624b87981a6d728690599565e48b1e9",
+      "size": 10980,
+      "sealed_at_utc": "2026-08-28T15:57:37.399742+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_03_vibe_content.md",
+      "sha256": "51fed642c0d8213fe869543a9896d2e1f96cff3c6c9e8ca2d37aa6ba680490e2",
+      "size": 40473,
+      "sealed_at_utc": "2026-08-28T15:46:08.454551+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_04_rp_experience.md",
+      "sha256": "b373fa30bb582af2851b55247fcbd7191e32dca27edece26ca9677b480732328",
+      "size": 39875,
+      "sealed_at_utc": "2026-08-28T15:49:34.347375+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_04_rp_experience_supplement_1.md",
+      "sha256": "842da6bb5b4110bf9fc381a1bf8148977f608fdd8bcab2ca02c63d1a556d563d",
+      "size": 16125,
+      "sealed_at_utc": "2026-08-28T15:57:18.397798+00:00"
+    },
+    {
+      "path": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/2/sub_audit_05_security_resilience.md",
+      "sha256": "e14fdfd3049e2d7215430c914879391fc24fe985e1f9592a67bfbecafbb82aac",
+      "size": 44085,
+      "sealed_at_utc": "2026-08-28T15:51:31.700479+00:00"
+    }
+  ],
+  "missing_source_reports": [],
+  "finalized_at_utc": "2026-08-28T15:57:51.173776+00:00"
+}

@@ -1,9 +1,12 @@
 # src/chitchat/services/post_turn_analyzer.py
 # [v1.2.0] 통합 턴 결과 및 장면/캐릭터 상태 분석기
 
+import asyncio
 import json
 import logging
 import re
+import unicodedata
+from itertools import product
 from datetime import datetime, timezone
 from typing import Any, Tuple, Literal
 
@@ -68,6 +71,162 @@ def validate_player_commitments(user_text: str, commitments: object) -> list[str
         validated.append(commitment)
     return validated
 
+
+def validate_scene_mutation_evidence(
+    user_text: str,
+    assistant_text: str,
+    patch_data: object,
+    *,
+    character_names: dict[str, str] | None = None,
+) -> None:
+    """모든 Scene mutation의 typed target과 지정 message exact span을 검증한다."""
+    if patch_data is None:
+        return
+    if not isinstance(patch_data, dict):
+        raise ValueError("scene_patch는 JSON 객체 또는 null이어야 합니다.")
+    character_names = character_names or {}
+    try:
+        patch = SceneStatePatch.model_validate(patch_data)
+    except ValueError as exc:
+        raise ValueError("scene mutation evidence schema가 유효하지 않습니다.") from exc
+
+    expected: set[tuple[str, str]] = set()
+    scalar_operations = {
+        "location": "location_set",
+        "time_label": "time_set",
+        "situation_summary": "summary_set",
+    }
+    for field_name, operation in scalar_operations.items():
+        value = getattr(patch, field_name)
+        if value is not None:
+            expected.add((operation, value))
+
+    list_operations = {
+        "characters_entered": "character_enter",
+        "characters_left": "character_leave",
+        "events_added": "event_add",
+        "events_resolved": "event_resolve",
+        "facts_added": "fact_add",
+        "facts_removed": "fact_remove",
+        "hooks_added": "hook_add",
+        "hooks_resolved": "hook_resolve",
+        "flags_removed": "flag_remove",
+    }
+    for field_name, operation in list_operations.items():
+        expected.update((operation, target) for target in getattr(patch, field_name))
+    expected.update(("flag_set", target) for target in patch.flags_set)
+
+    supplied: set[tuple[str, str]] = set()
+    messages = {"user": user_text, "assistant": assistant_text}
+    for evidence in patch.evidence:
+        pair = (evidence.operation, evidence.canonical_target)
+        if pair not in expected or pair in supplied:
+            raise ValueError("scene mutation evidence의 operation/target mapping이 유효하지 않습니다.")
+        if evidence.source_span not in messages[evidence.source_message]:
+            raise ValueError("scene mutation evidence span이 지정된 current-turn message에 없습니다.")
+        normalized_span = _normalize_scene_claim(evidence.source_span)
+        normalized_claim = _normalize_scene_claim(evidence.normalized_claim)
+        if normalized_claim not in normalized_span:
+            raise ValueError("scene mutation evidence normalized claim이 source span에 없습니다.")
+        if evidence.operation in {
+            "location_set", "time_set", "summary_set",
+            "event_add", "event_resolve", "fact_add", "fact_remove",
+            "hook_add", "hook_resolve",
+        }:
+            normalized_target = _normalize_scene_claim(evidence.canonical_target)
+            if normalized_claim != normalized_target or normalized_target not in normalized_span:
+                raise ValueError("scene mutation evidence가 text target과 인과적으로 연결되지 않았습니다.")
+        elif evidence.operation in {"character_enter", "character_leave"}:
+            name = character_names.get(evidence.canonical_target)
+            if (
+                name is None
+                or normalized_claim != _normalize_scene_claim(name)
+                or normalized_claim not in normalized_span
+            ):
+                raise ValueError("scene character mutation evidence의 canonical ID/name mapping이 없습니다.")
+        elif evidence.operation in {"flag_set", "flag_remove"}:
+            value = patch.flags_set.get(evidence.canonical_target)
+            if not _flag_claim_matches(
+                evidence.canonical_target, value, evidence.operation, normalized_claim,
+            ):
+                raise ValueError("scene flag mutation evidence의 canonical alias/state mapping이 없습니다.")
+        supplied.add(pair)
+    if supplied != expected:
+        raise ValueError("scene mutation에 typed evidence가 없는 항목이 있습니다.")
+
+
+def _normalize_scene_claim(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(normalized.split())
+
+
+_FLAG_TOKEN_ALIASES: dict[str, set[str]] = {
+    "door": {"door", "문이", "문을", "문은"},
+    "room": {"room", "방이", "방을", "방은"},
+    "window": {"window", "창문이", "창문을", "창문은"},
+    "locked": {"locked", "잠겼", "잠긴", "잠금"},
+    "open": {"open", "opened", "열렸", "열린", "열림"},
+    "closed": {"closed", "닫혔", "닫힌", "닫힘"},
+    "active": {"active", "활성"},
+    "ready": {"ready", "준비"},
+    "light": {"light", "불", "조명"},
+    "on": {"on", "켜졌", "켜진"},
+    "off": {"off", "꺼졌", "꺼진"},
+}
+_FLAG_INVERSE_ALIASES: dict[str, set[str]] = {
+    "locked": {"unlocked", "잠금 해제", "열렸", "열린", "열림"},
+    "open": {"closed", "닫혔", "닫힌", "닫힘"},
+    "closed": {"open", "opened", "열렸", "열린", "열림"},
+    "active": {"inactive", "비활성", "해제"},
+    "ready": {"not ready", "준비 해제", "준비되지"},
+    "on": {"off", "꺼졌", "꺼진"},
+    "off": {"on", "켜졌", "켜진"},
+}
+
+
+def _flag_claim_matches(
+    target: str,
+    value: object,
+    operation: str,
+    normalized_claim: str,
+) -> bool:
+    tokens = target.casefold().split("_")
+    match_groups: list[list[int]] = []
+    for index, token in enumerate(tokens):
+        inverse = operation == "flag_remove" or (operation == "flag_set" and value is False)
+        aliases = (
+            _FLAG_INVERSE_ALIASES.get(token)
+            if inverse and index == len(tokens) - 1
+            else None
+        ) or _FLAG_TOKEN_ALIASES.get(token, {token})
+        positions = [
+            position
+            for alias in aliases
+            for position in _alias_positions(normalized_claim, alias)
+        ]
+        if not positions:
+            return False
+        match_groups.append(positions)
+    if operation == "flag_set" and not isinstance(value, bool):
+        normalized_value = _normalize_scene_claim(str(value))
+        value_positions = _alias_positions(normalized_claim, normalized_value)
+        if not value_positions:
+            return False
+        match_groups.append(value_positions)
+    return any(max(indexes) - min(indexes) <= 64 for indexes in product(*match_groups))
+
+
+def _alias_positions(claim: str, alias: str) -> list[int]:
+    if alias.isascii() and re.fullmatch(r"[a-z0-9 ]+", alias):
+        pattern = rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])"
+        return [match.start() for match in re.finditer(pattern, claim)]
+    positions: list[int] = []
+    start = 0
+    while (position := claim.find(alias, start)) >= 0:
+        positions.append(position)
+        start = position + max(1, len(alias))
+    return positions
+
 class PostTurnAnalyzer:
     """스트리밍 대화 완료 후 LLM을 1회 호출하여 턴 결과, 장면 패치, 캐릭터 동적 상태 변경을 통합 분석한다."""
 
@@ -102,7 +261,9 @@ class PostTurnAnalyzer:
         scene_row = self._repos.scene_states.get_by_session_id(session_id)
         if scene_row is None:
             raise ValueError(f"세션 '{session_id}'의 SceneState가 없습니다.")
-        current_scene = decode_scene_state(scene_row.state_blob)
+        current_scene = decode_scene_state(
+            scene_row.state_blob, expected_session_id=session_id,
+        )
 
         # 2. 캐릭터 동적 상태 목록 로드 (세션에 참여 중인 모든 캐릭터들 대상)
         session_row = self._repos.chat_sessions.get_by_id(session_id)
@@ -114,7 +275,11 @@ class PostTurnAnalyzer:
         for char_id in persona_ids:
             ds_row = self._repos.dynamic_states.get_by_character_session(char_id, session_id)
             if ds_row:
-                state = self._dse.decompress_state(ds_row.state_blob)
+                state = self._dse.decompress_state(
+                    ds_row.state_blob,
+                    expected_character_id=char_id,
+                    expected_session_id=session_id,
+                )
             else:
                 state = self._dse.create_initial_state(char_id, session_id)
             dynamic_states.append(state)
@@ -190,17 +355,18 @@ class PostTurnAnalyzer:
             adapter = self._providers.get(prov.provider_kind)
             response_text = ""
             stream = adapter.stream_chat(profile_data, request, api_key)
-            try:
-                async for chunk in stream:
-                    response_text += chunk.delta
-                    if len(response_text.encode("utf-8")) > 256 * 1024:
-                        raise ValueError("후처리 Provider 출력이 256 KiB 상한을 초과했습니다.")
-                    if chunk.finish_reason:
-                        break
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
+            async with asyncio.timeout(30):
+                try:
+                    async for chunk in stream:
+                        response_text += chunk.delta
+                        if len(response_text.encode("utf-8")) > 256 * 1024:
+                            raise ValueError("후처리 Provider 출력이 256 KiB 상한을 초과했습니다.")
+                        if chunk.finish_reason:
+                            break
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        await close()
 
             if not response_text.strip():
                 raise ValueError("LLM response was empty")
@@ -239,6 +405,10 @@ class PostTurnAnalyzer:
                 scene_patch_data.setdefault("facts_added", facts)
                 scene_patch_data.setdefault("hooks_added", hooks)
                 parsed_data["scene_patch"] = scene_patch_data
+            validate_scene_mutation_evidence(
+                user_text, assistant_text, parsed_data.get("scene_patch"),
+                character_names=character_names,
+            )
 
             turn_result = self._map_to_turn_result(
                 session_id, user_msg_id, assistant_msg_id, turn_number,
@@ -263,7 +433,7 @@ class PostTurnAnalyzer:
                     continue
                 # 상태 복제
                 cloned_state = DynamicCharacterState.model_validate(state.model_dump())
-                self._dse.increment_turn(cloned_state)
+                before_semantic = cloned_state.model_dump(exclude={"version", "turn_count", "updated_at_iso"})
 
                 if char_update_data:
                     # 관계 변경량 적용
@@ -301,7 +471,19 @@ class PostTurnAnalyzer:
                             impact_summary=event_data.get("impact", "")[:500]
                         )
                 self._dse.bound_live_state(cloned_state)
-                updated_states.append(cloned_state)
+                after_semantic = cloned_state.model_dump(exclude={"version", "turn_count", "updated_at_iso"})
+                if after_semantic != before_semantic:
+                    self._dse.increment_turn(cloned_state)
+                    updated_states.append(cloned_state)
+
+            if next_scene is None and not updated_states and turn_result.analysis_status == "applied":
+                turn_data = turn_result.model_dump()
+                turn_data.update({
+                    "analysis_status": "no_change",
+                    "dynamic_state_mode": "unchanged",
+                    "scene_patch": None,
+                })
+                turn_result = TurnResult.model_validate(turn_data)
 
             return turn_result, next_scene, updated_states
 
@@ -343,27 +525,6 @@ class PostTurnAnalyzer:
             dynamic_state_mode="unchanged"
         )
         return turn_result, None, []
-
-    def _keyword_fallback_analysis(self, state: DynamicCharacterState, text: str) -> None:
-        """기존 chitchat 키워드 매칭 fallback 분석"""
-        keyword_triggers = {
-            "약속": ("promise_kept", {"trust": 3}),
-            "고마워": ("praise", {"trust": 2, "familiarity": 1}),
-            "미안": ("conflict_repair", {"trust": 1, "repair_ability": 2}),
-            "싫어": ("boundary_violation", {"trust": -3, "fear_of_rejection": 2}),
-            "비밀": ("vulnerability", {"trust": 4, "emotional_reliance": 3}),
-            "처음": ("shared_experience", {"familiarity": 3}),
-            "도와줘": ("initiation", {"emotional_reliance": 2, "fear_of_rejection": -1}),
-        }
-        for kw, (trigger, changes) in keyword_triggers.items():
-            if kw in text:
-                self._dse.add_memory(
-                    state,
-                    trigger_type=trigger,
-                    content=f"대화 중 키워드 '{kw}' 감지됨",
-                    emotional_impact=", ".join(f"{k}{'+' if v>0 else ''}{v}" for k, v in changes.items())
-                )
-                self._dse.update_relationship(state, changes)
 
     def _build_prompt(
         self,
@@ -415,6 +576,9 @@ class PostTurnAnalyzer:
   - `facts_added`와 `facts_removed`: 확정 사실의 live projection을 추가/제거합니다.
   - `hooks_added`와 `hooks_resolved`: 미해결 훅의 live projection을 추가/해결합니다.
   - `flags_set`과 `flags_removed`: 교집합이 없어야 합니다. 플래그 키는 오직 `^[a-z][a-z0-9_]{0,63}$` 형식만 지원합니다.
+  - 모든 실제 변경은 `evidence`에 정확히 한 번 포함합니다. 각 항목은 `operation`, 내부 canonical ID/key 또는 patch 값인 `canonical_target`, target 의미를 자연어로 정규화한 `normalized_claim`, `source_message`(`user`/`assistant`), 지정 message에서 글자 그대로 복사한 `source_span`을 가집니다.
+  - location/time/summary/event/fact/hook의 `normalized_claim`은 canonical target과 같고 source span 안에 그대로 있어야 합니다. message의 무관한 문구를 evidence로 사용하지 마세요.
+  - flag는 `true`나 내부 key를 자연어에서 찾지 말고, 예를 들어 `flag_set`/`door_locked`와 실제 문장 `문이 잠겼다` span을 연결합니다.
 
 # [캐릭터 상태 변경(character_updates) 규칙]
 - `relationship_changes`: trust, familiarity, emotional_reliance 등 관계 변수 8개에 대해 증감량(-10 ~ +10 범위 정수)을 기입하세요. 변화 없으면 0.

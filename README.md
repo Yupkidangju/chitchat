@@ -27,7 +27,8 @@
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock
+pip install --no-deps -e .
 python -m chitchat.main
 ```
 
@@ -64,7 +65,8 @@ python -m chitchat.main
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock
+pip install --no-deps -e .
 python -m chitchat.main
 ```
 
@@ -96,7 +98,8 @@ See [BUILD_GUIDE.md](BUILD_GUIDE.md) for the full installation guide.
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock
+pip install --no-deps -e .
 python -m chitchat.main
 ```
 
@@ -126,7 +129,8 @@ python -m chitchat.main
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock
+pip install --no-deps -e .
 python -m chitchat.main
 ```
 
@@ -156,7 +160,8 @@ python -m chitchat.main
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock
+pip install --no-deps -e .
 python -m chitchat.main
 ```
 

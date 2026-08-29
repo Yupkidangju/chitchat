@@ -47,6 +47,7 @@ def _bounded_content_preview(content: str, limit: int) -> tuple[str, bool, int]:
 
 class SceneStateResponse(SceneState):
     persisted: bool
+    character_names: dict[str, str] = Field(default_factory=dict)
 
 
 class TurnResultResponse(BaseModel):
@@ -99,6 +100,28 @@ class SendMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=32768)
 
 
+def _prompt_preview_payload(assembled: Any) -> dict[str, Any]:
+    messages: list[dict[str, str]] = []
+    used = 0
+    for message in assembled.messages:
+        remaining = 64 * 1024 - used
+        if remaining <= 0:
+            break
+        content = message.content.encode("utf-8")[:min(16 * 1024, remaining)].decode(
+            "utf-8", errors="ignore",
+        )
+        messages.append({"role": message.role, "content": content})
+        used += len(content.encode("utf-8"))
+    return {
+        "provider_messages": messages,
+        "provider_payload_bytes": used,
+        "total_token_estimate": assembled.total_tokens,
+        "budget_tokens": assembled.budget_tokens,
+        "matched_lore_entry_ids": assembled.matched_lore_entry_ids,
+        "truncated_history_message_ids": assembled.truncated_history_message_ids,
+    }
+
+
 class WebSocketCapabilityResponse(BaseModel):
     capability: str
 
@@ -136,6 +159,18 @@ async def create_session(
         status=row.status,
         created_at=row.created_at,
     )
+
+
+@router.post("/sessions/{session_id}/prompt-preview")
+async def preview_prompt(
+    session_id: str, body: SendMessageRequest,
+    svc: ChatService = Depends(get_chat_service),
+) -> dict[str, Any]:
+    try:
+        assembled = svc.build_prompt_preview(session_id, body.content)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _prompt_preview_payload(assembled)
 
 
 @router.get("/sessions/{session_id}")
@@ -226,7 +261,7 @@ async def delete_session(
     session_id: str, svc: ChatService = Depends(get_chat_service),
 ) -> dict[str, bool]:
     """채팅 세션을 삭제한다."""
-    ok = svc.delete_session(session_id)
+    ok = await svc.close_and_delete_session(session_id)
     if not ok:
         raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
     return {"deleted": True}
@@ -242,57 +277,46 @@ async def get_dynamic_state(
 
     [v1.0.0 Phase 7] DynamicStateEngine으로 ZSTD blob을 해동하여 JSON으로 반환한다.
     """
-    ds_row = repos.dynamic_states.get_by_session(session_id)
-    if not ds_row:
+    ds_rows = repos.dynamic_states.get_all_by_session(session_id)
+    if not ds_rows:
         return {
             "exists": False,
             "session_id": session_id,
             "message": "이 세션에 동적 상태가 아직 없습니다.",
         }
 
+    characters: list[dict[str, Any]] = []
     try:
-        state = dse.decompress_state(ds_row.state_blob)
+        for ds_row in ds_rows:
+            state = dse.decompress_state(
+                ds_row.state_blob,
+                expected_character_id=ds_row.character_id,
+                expected_session_id=session_id,
+            )
+            persona = repos.ai_personas.get_by_id(state.character_id)
+            characters.append({
+                "character_id": state.character_id,
+                "character_name": persona.name if persona else state.character_id,
+                "turn_count": state.turn_count,
+                "version": state.version,
+                "updated_at": state.updated_at_iso,
+                "relationship": state.relationship_state.model_dump(),
+                "emotional_state": state.current_emotional_state,
+                "defense_strategy": state.active_defense_strategy,
+                "memories": [
+                    {"id": m.id, "trigger": m.trigger_type, "content": m.content,
+                     "impact": m.emotional_impact, "turn": m.turn_number}
+                    for m in state.memories[-10:]
+                ],
+                "events": [
+                    {"id": e.id, "type": e.event_type, "description": e.description,
+                     "turn": e.turn_number}
+                    for e in state.events[-5:]
+                ],
+            })
     except StateBlobError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {
-        "exists": True,
-        "session_id": session_id,
-        "character_id": state.character_id,
-        "turn_count": state.turn_count,
-        "version": state.version,
-        "updated_at": state.updated_at_iso,
-        "relationship": {
-            "trust": state.relationship_state.trust,
-            "familiarity": state.relationship_state.familiarity,
-            "emotional_reliance": state.relationship_state.emotional_reliance,
-            "comfort_with_silence": state.relationship_state.comfort_with_silence,
-            "willingness_to_initiate": state.relationship_state.willingness_to_initiate,
-            "fear_of_rejection": state.relationship_state.fear_of_rejection,
-            "boundary_sensitivity": state.relationship_state.boundary_sensitivity,
-            "repair_ability": state.relationship_state.repair_ability,
-        },
-        "emotional_state": state.current_emotional_state,
-        "defense_strategy": state.active_defense_strategy,
-        "memories": [
-            {
-                "id": m.id,
-                "trigger": m.trigger_type,
-                "content": m.content,
-                "impact": m.emotional_impact,
-                "turn": m.turn_number,
-            }
-            for m in state.memories[-10:]
-        ],
-        "events": [
-            {
-                "id": e.id,
-                "type": e.event_type,
-                "description": e.description,
-                "turn": e.turn_number,
-            }
-            for e in state.events[-5:]
-        ],
-    }
+    return {"exists": True, "session_id": session_id, "characters": characters}
 
 
 @router.get("/sessions/{session_id}/scene-state", response_model=SceneStateResponse)
@@ -310,10 +334,15 @@ async def get_scene_state(
         raise HTTPException(status_code=404, detail="해당 세션에 장면 상태가 존재하지 않습니다.")
 
     try:
-        scene_state = decode_scene_state(row.state_blob)
+        scene_state = decode_scene_state(row.state_blob, expected_session_id=session_id)
     except SceneStateBlobError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    character_names = {
+        character_id: (persona.name if persona else character_id)
+        for character_id in scene_state.present_character_ids
+        for persona in [repos.ai_personas.get_by_id(character_id)]
+    }
     return SceneStateResponse(
         session_id=scene_state.session_id,
         location=scene_state.location,
@@ -328,6 +357,7 @@ async def get_scene_state(
         updated_turn=scene_state.updated_turn,
         updated_at_iso=scene_state.updated_at_iso,
         persisted=True,
+        character_names=character_names,
     )
 
 
@@ -404,8 +434,8 @@ async def chat_websocket(
             client_host=websocket.client.host if websocket.client else None,
             allowed_origins=set(AppSettings().cors_allow_origins),
         )
-    except ValueError as exc:
-        await websocket.close(code=4403, reason=str(exc))
+    except ValueError:
+        await websocket.close(code=4403, reason="WebSocket peer validation failed")
         return
 
     offered_protocols = [
@@ -427,6 +457,11 @@ async def chat_websocket(
         return
 
     await websocket.accept(subprotocol="chitchat")
+    try:
+        chat_service.acquire_ws_connection(session_id)
+    except ValueError:
+        await websocket.close(code=1013, reason="WebSocket connection limit exceeded")
+        return
 
     # [v1.1.1] 현재 스트리밍 태스크 추적
     streaming_task: asyncio.Task[None] | None = None
@@ -479,7 +514,8 @@ async def chat_websocket(
             else:
                 # 스트리밍 중이 아님 — 일반 receive loop
                 streaming_task = None  # 완료된 task 정리
-                data = await websocket.receive_text()
+                async with asyncio.timeout(120):
+                    data = await websocket.receive_text()
                 chat_service.check_ws_frame(session_id, data)
 
                 # [v1.1.1] cancel 메시지가 스트리밍 종료 후 도착했으면 무시
@@ -495,7 +531,7 @@ async def chat_websocket(
                 )
     except ValueError as exc:
         logger.warning("WebSocket 정책 위반: 세션=%s, 이유=%s", session_id, exc)
-        await websocket.close(code=1008, reason=str(exc))
+        await websocket.close(code=1008, reason="WebSocket policy violation")
     except WebSocketDisconnect:
         logger.info("WebSocket 연결 종료: 세션 %s", session_id)
     finally:
@@ -507,6 +543,7 @@ async def chat_websocket(
             except (asyncio.CancelledError, Exception):
                 pass
             logger.debug("스트리밍 태스크 정리 완료: 세션 %s", session_id)
+        chat_service.release_ws_connection(session_id)
 
 
 async def _stream_ai_response(
@@ -522,19 +559,29 @@ async def _stream_ai_response(
 
     [v1.1.1] asyncio.CancelledError를 전파하여 cancel 프로토콜을 지원한다.
     """
-    # 완료/에러 상태를 추적하는 이벤트
-    done_event = asyncio.Event()
-    result: dict[str, Any] = {"error": None}
+    send_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=64)
 
-    # 현재 이벤트 루프 참조 — 콜백에서 안전한 전송을 위해 사용
-    loop = asyncio.get_running_loop()
+    async def sender() -> None:
+        while True:
+            item = await send_queue.get()
+            try:
+                if item is None:
+                    return
+                await websocket.send_json(item)
+            finally:
+                send_queue.task_done()
+
+    sender_task = asyncio.create_task(sender())
+
+    def enqueue(payload: dict[str, Any]) -> None:
+        try:
+            send_queue.put_nowait(payload)
+        except asyncio.QueueFull as exc:
+            raise ValueError("WebSocket sender backpressure 상한을 초과했습니다.") from exc
 
     def on_chunk(delta: str) -> None:
         """스트리밍 청크를 WebSocket으로 전송한다."""
-        asyncio.run_coroutine_threadsafe(
-            websocket.send_json({"type": "chunk", "content": delta}),
-            loop,
-        )
+        enqueue({"type": "chunk", "content": delta})
 
     def on_finish(
         full_text: str,
@@ -547,41 +594,88 @@ async def _stream_ai_response(
 
         [v1.2.0] turn_result_status와 scene_revision을 포함하여 WebSocket done 이벤트를 전송한다.
         """
-        asyncio.run_coroutine_threadsafe(
-            websocket.send_json({
-                "type": "done",
-                "content": "",
-                "usage": usage,
-                "message_id": message_id,
-                "turn_result_status": turn_result_status,
-                "scene_revision": scene_revision,
-            }),
-            loop,
-        )
-        done_event.set()
+        enqueue({
+            "type": "done",
+            "content": "",
+            "usage": usage,
+            "message_id": message_id,
+            "turn_result_status": turn_result_status,
+            "scene_revision": scene_revision,
+        })
 
     def on_error(error_msg: str) -> None:
         """스트리밍 에러 시 error 메시지를 전송한다."""
-        result["error"] = error_msg
-        asyncio.run_coroutine_threadsafe(
-            websocket.send_json({"type": "error", "content": error_msg}),
-            loop,
+        allowlist = {
+            "스트리밍이 취소되었습니다.": (
+                "STREAM_CANCELLED", "스트리밍이 취소되었습니다.",
+            ),
+            "세션이 종료 중입니다.": (
+                "SESSION_CLOSING", "세션이 종료 중입니다.",
+            ),
+            "세션의 대기 중인 턴이 가득 찼습니다. 현재 응답 후 다시 시도하세요.": (
+                "TURN_QUEUE_FULL", "현재 응답 후 다시 시도하세요.",
+            ),
+            "세션을 찾을 수 없습니다.": (
+                "SESSION_NOT_FOUND", "세션을 찾을 수 없습니다.",
+            ),
+            "Provider API Key 설정을 확인해주세요.": (
+                "PROVIDER_KEY_REQUIRED", "Provider API Key 설정을 확인해주세요.",
+            ),
+        }
+        code, message = allowlist.get(
+            error_msg, ("STREAM_FAILED", "AI 스트리밍 처리에 실패했습니다."),
         )
-        done_event.set()
+        enqueue({"type": "error", "code": code, "content": message})
 
     # 스트리밍 실행 — start_stream은 async이므로 직접 await
     try:
-        await chat_service.start_user_turn(
-            session_id, user_content, on_chunk, on_finish, on_error,
+        producer_task = asyncio.create_task(
+            chat_service.start_user_turn(
+                session_id, user_content, on_chunk, on_finish, on_error,
+            )
         )
+        done, _pending = await asyncio.wait(
+            {producer_task, sender_task}, return_when=asyncio.FIRST_COMPLETED,
+        )
+        if sender_task in done and sender_task.exception() is not None:
+            producer_task.cancel()
+            try:
+                await producer_task
+            except asyncio.CancelledError:
+                pass
+            raise RuntimeError("stable websocket send failure") from None
+        await producer_task
+        send_queue.put_nowait(None)
+        await sender_task
     except asyncio.CancelledError:
         # [v1.1.1] 스트리밍 취소 시 stopped 메시지 전송
         logger.info("스트리밍 취소 완료: 세션 %s", session_id)
+        sender_task.cancel()
+        try:
+            await sender_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
         await websocket.send_json({
-            "type": "error",
+            "type": "error", "code": "STREAM_CANCELLED",
             "content": "스트리밍이 취소되었습니다.",
         })
         raise  # CancelledError 전파하여 상위에서 정리
     except Exception as e:
-        logger.error("AI 스트리밍 예외: %s", e)
-        await websocket.send_json({"type": "error", "content": str(e)})
+        logger.error("AI 스트리밍 예외: %s", type(e).__name__)
+        sender_task.cancel()
+        try:
+            await sender_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+        try:
+            await websocket.send_json({
+                "type": "error", "code": "STREAM_FAILED",
+                "content": "AI 스트리밍 처리에 실패했습니다.",
+            })
+        except Exception:
+            pass
+        raise RuntimeError("stable websocket send failure") from None

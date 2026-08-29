@@ -74,6 +74,10 @@ def _seed_session_dependencies(repos: RepositoryRegistry) -> tuple[str, str]:
     repos.user_personas.upsert(UserPersonaRow(
         id="up_1", name="User", description="사용자",
     ))
+    repos.ai_personas.upsert(AIPersonaRow(
+        id="ai_mira", name="미라", role_name="관리자", personality="신중함",
+        speaking_style="존댓말", source_persona_json="{}",
+    ))
     repos.chat_profiles.upsert(ChatProfileRow(
         id="cp_1", name="Chat", model_profile_id="mp_1",
         ai_persona_ids_json='["ai_mira"]', prompt_order_json="[]",
@@ -92,11 +96,9 @@ def test_fin_f001_dynamic_state_uses_ai_persona_fk_and_pair_unique() -> None:
     session_row = ChatService(
         repos, MagicMock(), MagicMock(), PromptService(repos),
     ).create_session("세션", chat_profile_id, user_persona_id)
+    initial = repos.dynamic_states.get_by_character_session("ai_mira", session_row.id)
+    assert initial is not None
     state = DynamicStateEngine().create_initial_state("ai_mira", session_row.id)
-    repos.dynamic_states.upsert(DynamicStateRow(
-        id="ds_1", character_id="ai_mira", session_id=session_row.id,
-        state_blob=DynamicStateEngine().compress_state(state), version=1, turn_count=0,
-    ))
     with pytest.raises(ValueError, match="이미 존재"):
         repos.dynamic_states.upsert(DynamicStateRow(
             id="ds_2", character_id="ai_mira", session_id=session_row.id,
@@ -284,10 +286,6 @@ def test_fin_f011_f013_turn_result_is_idempotent_and_dynamic_state_uses_cas() ->
     user2 = service.save_user_message(session_row.id, "다가간다")
     assistant2 = service.save_assistant_message(session_row.id, "미라가 바라본다")
     initial = DynamicStateEngine().create_initial_state("ai_mira", session_row.id)
-    repos.dynamic_states.upsert(DynamicStateRow(
-        id="ds_1", character_id="ai_mira", session_id=session_row.id,
-        state_blob=DynamicStateEngine().compress_state(initial), version=1, turn_count=0,
-    ))
     stale = initial.model_copy(deep=True)
     stale.version = 3
     stale.turn_count = 2
@@ -322,11 +320,7 @@ def test_fin_f015_session_delete_removes_complete_state_graph() -> None:
         summary="분석 실패", outcome="no_state_change", analysis_status="failed",
         analysis_error="fixture", dynamic_state_mode="unchanged",
     ))
-    state = DynamicStateEngine().create_initial_state("ai_mira", session_row.id)
-    repos.dynamic_states.upsert(DynamicStateRow(
-        id="ds_1", character_id="ai_mira", session_id=session_row.id,
-        state_blob=DynamicStateEngine().compress_state(state), version=1, turn_count=0,
-    ))
+    assert repos.dynamic_states.get_by_character_session("ai_mira", session_row.id) is not None
     assert service.delete_session(session_row.id) is True
     assert repos.chat_sessions.get_by_id(session_row.id) is None
     assert repos.scene_states.get_by_session_id(session_row.id) is None
@@ -533,10 +527,10 @@ def test_fin_f002_f003_live_state_and_continuity_reach_next_prompt() -> None:
 
     dynamic = DynamicStateEngine().create_initial_state("ai_mira", session_row.id)
     dynamic.current_emotional_state = "경계하지만 호기심이 있음"
-    repos.dynamic_states.upsert(DynamicStateRow(
-        id="ds_1", character_id="ai_mira", session_id=session_row.id,
-        state_blob=DynamicStateEngine().compress_state(dynamic), version=1, turn_count=0,
-    ))
+    dynamic_row = repos.dynamic_states.get_by_character_session("ai_mira", session_row.id)
+    assert dynamic_row is not None
+    dynamic_row.state_blob = DynamicStateEngine().compress_state(dynamic)
+    repos.dynamic_states.upsert(dynamic_row)
     assembled = PromptService(repos).build_prompt(
         chat_profile_id="cp_1", user_persona_id="up_1", history_messages=[],
         current_input="문을 살핀다", context_budget=8192, max_output_tokens=1024,

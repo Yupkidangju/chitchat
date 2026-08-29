@@ -281,7 +281,7 @@ class TestMigrationScenarios:
         conn.commit()
         conn.close()
 
-        with pytest.raises(RuntimeError, match="손상"):
+        with pytest.raises(RuntimeError, match="손상|FK violation"):
             run_migrations(db_path)
 
         conn = sqlite3.connect(str(db_path))
@@ -311,3 +311,24 @@ class TestMigrationScenarios:
             "ix_chat_messages_session_role",
         }.issubset(after)
         engine.dispose()
+
+    def test_failed_upgrade_restores_exact_database_for_retry(
+        self, tmp_db: tuple, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        db_path, _ = tmp_db
+        cfg = Config(str(migration_module._ALEMBIC_INI))
+        cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+        cfg.set_main_option("script_location", str(migration_module._ALEMBIC_DIR))
+        command.upgrade(cfg, "d72f8a4c91b3")
+        before = db_path.read_bytes()
+
+        def partial_then_fail(_cfg: object, _target: str) -> None:
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute("ALTER TABLE world_entries ADD COLUMN category TEXT")
+                conn.commit()
+            raise RuntimeError("injected DDL failure")
+
+        monkeypatch.setattr(migration_module.command, "upgrade", partial_then_fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            run_migrations(db_path)
+        assert db_path.read_bytes() == before

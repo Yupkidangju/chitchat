@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "turn": 4,
+  "project_root": "/mnt/Projects_SSD/python/chitchat",
+  "directory": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/4",
+  "source_reports": [
+    "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/4/sub_audit_01_remediation_reaudit.md"
+  ],
+  "final_report": "/mnt/Projects_SSD/python/chitchat/docs/multi_audit/4/final_audit_report_4.md",
+  "created_at_utc": "2026-08-28T18:17:08.018102+00:00"
+}
