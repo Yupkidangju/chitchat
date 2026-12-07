@@ -9,7 +9,23 @@
 
 ## [Unreleased]
 
+## [v1.3.0] - 2026-12-07
+
+### 추가됨
+
+- **CI/CD 및 크로스플랫폼 자동 릴리즈 파이프라인**: `.github/workflows/ci.yml`(ruff, mypy, pytest, Alembic 실DB FK/CASCADE, JS 구문/이모지 검사)과 `.github/workflows/release.yml`(`v*` 태그 시 Ubuntu/Windows/macOS PyInstaller ZIP 빌드, `SHA256SUMS.txt` 및 GitHub Release 자동 발행)을 추가했다.
+- **동적 월드 플레이어 개입·복구 루프 (`FD-10`, Phase 2)**: 턴 후처리 직전 ZSTD 상태 스냅샷(`pre_scene_blob`, `pre_dynamic_blobs_json`) 저장과 7개 플레이어 제어 API(`POST /api/sessions/{id}/rewind`, `POST /api/sessions/{id}/messages/{msg_id}/regenerate`, `POST /api/sessions/{id}/messages/{msg_id}/retry-analysis`, `PUT /api/sessions/{id}/scene-state`, `PUT /api/sessions/{id}/dynamic-state/{character_id}`, `POST /api/sessions/{id}/state/reset`, `PATCH /api/sessions/{id}/profile`) 및 채팅 타임라인/우측 패널 UI 액션을 추가했다.
+- **VibeSmith 심리 루프 및 SQLite 연관 기억 검색 (`FD-11`, Phase 3)**: `PostTurnAnalyzer`에 활성 전체 캐릭터 `id ↔ name` 매핑과 압축 심리 정책(`core_dynamic`, `social_model`, `emotional_dynamics`, `memory_policy`)을 주입하고 `topic_comfort`/`active_defense_strategy` 갱신을 연결했다. 쓰기 전용이었던 `memories` 테이블을 `mem.id` 보존 upsert 및 32개 초과 아카이브 기반 연관 기억 검색 저장소로 승격하고, 64메시지 초과 시 `SceneState.rolling_digest`, 관계 80+ 50% 체감 감쇠, 감정 기본선 회귀, 직전 `TurnResult` 연속성 블록 주입을 구현했다.
+- **CRUD 및 관리 UI 보완 (`FD-03`, `FD-07`, `FD-09`, `MED-06`)**: `PUT /api/lorebooks/{id}`, `PUT /api/worldbooks/{id}`, `WorldEntry.category` 전 계층 CRUD/UI, `UserPersona.enabled` API/UI, `providers.js`/`models.js`/`chat_profiles.js` 편집 버튼, `chat_session.js` 세션 삭제 확인 모달, `personas.js` 수동 생성 모달, `prompt_order.js` 활성 토글·필수 블록 잠금·기본값 초기화를 추가했다.
+- **Phase 4 채팅 중심 E2E 검증 (`FD-13`)**: `scripts/verify_phase4_chat_first_ui.mjs`를 추가하고 기존 SPA 검증 스크립트 3종을 `#settings-panel` 구조에 맞춰 갱신했다.
+
 ### 변경됨
+
+- **채팅 중심(Chat-First) 3-존 워크스페이스 · 클릭 오픈 `#settings-panel` · Monochrome Editorial B&W 테마 (`FD-13`, DD-45, Phase 4)**: 상시 10-메뉴 좌측 `#sidebar`를 폐지하고 `100vh` 3-존 채팅 워크스페이스(`#session-rail` 240px / `#chat-stage` 1fr max 760px / `#dynamic-state-panel` 320px)로 재편했다. 기존 9개 관리 화면은 활성 세션·WebSocket·스크롤을 끊지 않고 열리고 닫히는 클릭 오픈 `#settings-panel`(`role="dialog" aria-modal="true"`, `Ctrl+,`/`Esc`, 스택형 `dialog.js` 포커스 트랩/복원, `<1024px` 풀스크린 시트)로 통합했다. 라이트(기본)/다크 무채색 B&W 토큰과 미정의 CSS 변수 6종·`--font-size-base`(`13px`/`15px`/`17px`)를 `variables.css`에 정의하고, `icons.js` 단색 1.5px SVG로 교체해 UI 크롬 이모지를 전면 제거했다.
+- **`PostTurnAnalyzer` 근거 검증 재설계 및 `SceneState` FIFO 퇴거 (`FD-04`, DD-42, Phase 1)**: 추가 연산의 어근/키워드 앵커 검증, 해소/제거 연산의 verbatim 요구 제거, 한국어/영어 합성 `summary_set` 허용, 영어 11단어 `scene_flags` 화이트리스트 제거, `scene_patch` 실패 시 `analysis_status="partial"` 격리, `SceneState` 삽입 시간순 보존 및 32/64 상한 FIFO 퇴거를 적용했다.
+- **2단계 컨텍스트 예산 및 한국어 친화 토큰 추정 (`FD-05`, DD-42, Phase 1)**: `estimate_tokens()`를 `0.25` ASCII / `1.5` 비-ASCII 가중 합산 + 메시지당 `4`토큰 프레이밍으로 전환하고 Provider 400 초과 시 히스토리/로어북 50% 축소 1회 자동 재시도를 추가했다. `dynamic_state`를 `ai_persona`에서 분리해 1단계 필수 선할당에 배치하고 `PromptOrder` 후행 슬롯과 역할 교대 정규화를 적용했다.
+- **WebSocket 후처리 단계 분리 및 Keepalive (`FD-02`, Phase 1)**: 응답 DB 커밋 직후 `{"type": "analyzing", "message_id": ...}` 이벤트를 분리 송신해 후처리 중 Stop 시 완성 AI 응답을 보존하고, 30초 `ping`/`pong` keepalive와 120초 유휴 정상 종료를 도입했다.
+- **문서 계약 및 증거 동기화 (v1.3.0 릴리즈 최종 점검 완료)**: `spec.md`(§2.2, §12.5, §19.4), `DESIGN_DECISIONS.md`(DD-41~DD-46), `designs.md`(§1, §21), `README.md`(5개 언어), `implementation_summary.md`(§13), `docs/remediation/dynamic_world_remediation_evidence.md`(§1~§8)에 Phase 0~4 및 Round 2 Polish Pass(`R2-H01`~`R2-H11`, `R2-M01`~`R2-M09`)와 v1.3.0 최종 검증 결과(`407 passed`, ruff 0, mypy 58/0, 22 JS/MJS OK, `EMOJI_HITS: 0`, Alembic `f94c1a7b3e20` `PRAGMA foreign_key_check == []`, 빌드·CI/CD 워크플로우 점검)를 기록했다.
 
 - **Independent Turn 7 durable mutation remediation**: UserPersona create/update/delete와 Settings save/reset을 navigation 취소와 분리하고 stale UI/toast completion을 차단했다. delayed mutation 5/5 durable outcome, primary rapid 10/10, normal 1/2/10, fresh locked 368-test/package evidence를 기록했으며 Turn 8 독립 재감사 전까지 HOLD다.
 
@@ -33,6 +49,20 @@
 - **canonical RP identity 통합**: Persona/Vibe Fill/ChatProfile/DynamicState를 AIPersona ID로 통일하고 9섹션 원문 JSON을 canonical row에 보존한다.
 - **bounded organic state**: active fact/hook, per-character DynamicState, strict PromptOrder, total context budget, 최근 64-message history와 bounded snapshot/blob을 다음 prompt에 연결한다.
 - **턴 무결성 복구**: session single-writer, 명시적 message linkage, Scene/Dynamic CAS, TurnResult idempotency, durable failure, 전체 session graph delete를 적용한다.
+
+### 수정됨
+
+- **Round 2 Audit Polish Pass 무결성·호환성·접근성 마감 (`R2-H01`~`R2-H11`, `R2-M01`~`R2-M09`, `tests/test_round2_batch_a.py`·`test_round2_batch_b.py` 11건 추가)**:
+  - `reset_session_state()` 단일 트랜잭션 `MemoryRow` 삭제 및 과거/비활성 캐릭터 정리(`R2-H01`), `rollback_messages_and_restore_snapshot()` 세션 어시스턴트 턴 수(`restored_turn_number`) 기준 메모리 정리 및 사후 캐릭터 프루닝(`R2-H02`), `retry_turn_analysis()` 최신 턴 한정 + `partial` 선복원(`R2-H03`), 스트리밍 중 FD-10 즉시 409·`assistant` 되감기 시 쌍 `user` 동시 삭제(`R2-M04`), 프로필 수정 기존 세션 동기화·SQL CAS·`PUT /scene-state` `rolling_digest` 노출·`delete_provider_atomic()`(`R2-M05`).
+  - `validate_scene_mutation_evidence()` `claim_bridged` 타깃↔클레임 앵커·`character_enter`/`leave` 발화 이름 근거 강제(`R2-H04`), Post-History 중간 `role="system"` 제거 및 `current_input` 구조화 사용자 프리픽스 결합(`R2-H05`), OpenRouter/LM Studio `ProviderApiError` HTTP 400 오버플로 재시도 및 빈 히스토리 월드/로어 50% 축소(`R2-H06`), 균형 슬라이딩 `rolling_digest`·`defer()` 경량 `turn_results` 조회·`PostTurnAnalyzer` capability/항목 격리/감정 회귀·부재 부모 북 404(`R2-M01`~`M03`, `R2-M06`).
+  - `analyzing`/committed 응답 보존·`재분석` 노출·`stopStreaming()` 서버 확인 대기(`R2-H07`), `resetSessionComposerCaches()`·마지막 버블 `재생성` 한정·WS 단절 시 입력 복원(`R2-H08`), `apiError()` 422 `details` 결합(`R2-H09`), `dialog.js` `document`-level `keydown`·`tabindex="-1"`·`Ctrl+,` z-index 역전 차단(`R2-H10`), Dark Mode `--block-1`..`--block-9` 및 WCAG AA 대비·`<600px`/`<1024px` 반응형·단일 `role="tablist"`·`verify_phase4_chat_first_ui.mjs` 보강(`R2-H11`, `R2-M07`, `R2-M08`).
+- **AI 응답 원문 영구 덮어쓰기 수정 (`CRIT-01`/`FD-01`, Phase 0)**: `ChatService.save_assistant_message()`의 스냅샷 루프 변수 `content` 섀도잉을 `msg_content`로 격리하여 다중 턴 AI 응답 저장·히스토리·후처리 붕괴를 해결했다.
+- **WebSocket 취소 좀비 DB 변이 수정 (`CRIT-03`/`FD-02`, Phase 0)**: `_stream_ai_response()` 취소/예외 시 `producer_task.cancel()` 및 `asyncio.gather(..., return_exceptions=True)` 대기를 강제했다.
+- **`LoreEntry` 스키마 불일치 및 `Worldbook` 4청크 422 수정 (`CRIT-04`/`CRIT-05`/`FD-03`, Phase 0)**: `LoreEntry` 쓰기/읽기 상수(`1..6000`자 / 16 KiB / 순서 보존 casefold 중복 제거)를 단일화하고 `PromptService`가 비활성·손상 행을 경고 스킵하도록 수정했다. `WorldBatchSaveRequest`·`parse_world_response()` 상한을 40개로 상향하고 청크 간 중복 제목 제거 및 승인 모달 체크박스·펼침 미리보기를 추가했다.
+- **한국어 부정/조건 오탐·프롬프트 모순·세션 전환 레이스·UserPersona 덮어쓰기 수정 (`CRIT-02`/`CRIT-06`/`CRIT-08`/`HIGH-02`~`12`)**: `_NON_COMMITMENT_PATTERN` 한국어 오탐(`"안으로 들어간다"`, `"안녕하세요"`, `"정면"`, `"피아니스트"`), `AIPersona` 정적/라이브 모순 및 4섹션 중복, `present_character_ids` 원시 ULID 노출, 로어북 `break` 버그 및 `SceneState` 미스캔, `user_personas.js` `#up-id` 미초기화, `chat_session.js`/`chat_composer.js` `sessionGeneration`·`AbortSignal`·`ws-capability` 이후 소켓 누수, 스트리밍 중 Enter 유실, 매 턴 Inspector 강제 전환, 글로벌 422/404/409 오류 계약을 수정했다.
+- **Alembic 실DB `ON DELETE CASCADE` 및 WAL 복원 무결성 수정 (`HIGH-09`/`HIGH-11`/`FD-08`/`FD-09`, Phase 2)**: Alembic 리비전 `f94c1a7b3e20`으로 실제 SQLite DDL `ON DELETE CASCADE` 및 FK 인덱스 3종을 반영하고 번들 `chitchat.sqlite3`를 동기화했으며, `migrations.py`의 `PRAGMA wal_checkpoint(TRUNCATE)` 백업·`-wal`/`-shm` 복원 정리, 기동 시 `streaming` 고착 세션 복구, `created_at` 보존, `state_codec` 4 MiB 경계(`>`)를 수정했다.
+- **Provider 어댑터 및 능력 매핑 안정화 (`FD-12`, Phase 3)**: `capability_mapper.py` null 안전화 및 현대 Gemini `supports_json_mode` 추출, `gemini_provider.py` `chunk.text` 가드, OpenRouter/LM Studio trailing usage-only 청크 및 `stream=False` 지원, 런타임 `supported_parameters`/`max_output_tokens`/`streaming_enabled` 적용, `chat_history` 비활성 시 `truncated_count == 0`을 수정했다.
+- 실제 Chrome 화면에서 확인한 채팅 입력 폭과 하단 높이를 복구했다. 좁은 화면의 공급자 버튼 이탈, 프롬프트 정렬 압축, 정보 패널 접기/복원 및 overlay 닫기도 수정했다. 전체 10개 화면과 320~1920px 채팅 배치를 점검했으며 실행 범위와 증거는 `docs/audit/ui_layout_2026-10-02.md`에 기록했다.
 
 ### 보안
 

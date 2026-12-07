@@ -14,29 +14,73 @@ from collections.abc import Callable
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Tuple
-from chitchat.db.models import ChatMessageRow, ChatProfileRow, ChatSessionRow, UserPersonaRow
+from chitchat.config.user_preferences import UserPreferences
+from chitchat.db.models import (
+    ChatMessageRow,
+    ChatProfileRow,
+    ChatSessionRow,
+    DynamicStateRow,
+    TurnResultRow,
+    UserPersonaRow,
+)
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.domain.chat_session import InvalidSessionTransitionError, validate_session_transition
+from chitchat.domain.dynamic_state import DynamicCharacterState
 from chitchat.domain.ids import new_id
 from chitchat.domain.prompt_blocks import AssembledPrompt, estimate_tokens
 from chitchat.domain.provider_contracts import (
     ChatCompletionMessage, ChatCompletionRequest, ChatSessionStatus, ModelGenerationSettings,
 )
+from chitchat.providers.base import ProviderApiError, ProviderError
 from chitchat.providers.registry import ProviderRegistry
 from chitchat.secrets.key_store import KeyStore, KeyStoreError
 from chitchat.domain.scene import SceneState
 from chitchat.services.dynamic_state_engine import DynamicStateEngine
 from chitchat.services.prompt_service import PromptService
+from chitchat.services.state_codec import decode_scene_state, encode_scene_state
 from chitchat.security.websocket import FrameRateLimiter
 
 logger = logging.getLogger(__name__)
+
+
+class SessionConflictError(Exception):
+    """세션이 스트리밍 중이거나 CAS revision/version 충돌이 발생한 경우(HTTP 409)."""
 
 POST_TURN_TIMEOUT_SECONDS = 30.0
 
 # 콜백 타입: delta 텍스트를 UI에 전달
 OnChunkCallback = Callable[[str], None]
+OnAnalyzingCallback = Callable[[str], None]  # (assistant_message_id)
 OnFinishCallback = Callable[[str, dict[str, object] | None, str, str, int], None]  # (full_text, usage, message_id, turn_result_status, scene_revision)
 OnErrorCallback = Callable[[str], None]
+
+_CONTEXT_OVERFLOW_KEYWORDS = (
+    "context_length",
+    "context length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "input is too long",
+    "exceeds the maximum",
+    "exceeds context",
+    "prompt tokens",
+    "max_tokens",
+)
+
+
+def _is_context_overflow_error(exc: Exception) -> bool:
+    """R2-H06: Provider 예외가 실제 HTTP 400 컨텍스트 길이 초과 시그널인지 판별한다(비-오버플로 400 오판 차단)."""
+    if isinstance(exc, ProviderApiError):
+        if exc.status_code != 400:
+            return False
+        msg = str(exc).casefold()
+        return any(kw in msg for kw in _CONTEXT_OVERFLOW_KEYWORDS)
+    if isinstance(exc, ProviderError):
+        msg = str(exc).casefold()
+        return any(kw in msg for kw in _CONTEXT_OVERFLOW_KEYWORDS)
+    return False
 
 
 class ChatService:
@@ -70,6 +114,37 @@ class ChatService:
 
     # --- 세션 관리 ---
 
+    def _build_initial_dynamic_state(
+        self, persona_id: str, session_id: str,
+    ) -> DynamicCharacterState:
+        """AIPersona source_persona_json에서 초기 RelationshipState를 투영해 DynamicCharacterState를 생성한다."""
+        persona = self._repos.ai_personas.get_by_id(persona_id)
+        if persona is None or not persona.enabled:
+            raise ValueError(f"활성 AIPersona를 찾을 수 없습니다: {persona_id}")
+        from chitchat.domain.vibesmith_persona import RelationshipState
+        initial_relationship = RelationshipState()
+        try:
+            source = json.loads(persona.source_persona_json or "{}")
+            raw_relationship = source.get("social_model", {}).get("relationship_state")
+            if isinstance(raw_relationship, dict):
+                initial_relationship = RelationshipState.model_validate(raw_relationship)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise ValueError(f"AIPersona source 관계 상태가 유효하지 않습니다: {persona_id}") from exc
+        engine = self._dse or DynamicStateEngine()
+        return engine.create_initial_state(persona_id, session_id, initial_relationship)
+
+    def recover_stuck_streaming_sessions(self) -> int:
+        """FD-09 / MED-03: 앱 기동 시 DB에 status='streaming'으로 고착된 세션을 stopped로 복구한다."""
+        recovered = 0
+        now = datetime.now(timezone.utc).isoformat()
+        for session in self._repos.chat_sessions.get_all():
+            if session.status == "streaming":
+                session.status = "stopped"
+                session.updated_at = now
+                self._repos.chat_sessions.upsert(session)
+                recovered += 1
+        return recovered
+
     def create_session(self, title: str, chat_profile_id: str, user_persona_id: str) -> ChatSessionRow:
         """새 세션, SceneState와 selected character state를 원자적으로 생성한다."""
         cp = self._repos.chat_profiles.get_by_id(chat_profile_id)
@@ -84,25 +159,17 @@ class ChatService:
             user_persona_id=user_persona_id, status="draft",
             created_at=now, updated_at=now,
         )
-        scene = SceneState(session_id=row.id, updated_at_iso=now)
-        engine = self._dse or DynamicStateEngine()
-        dynamic_states = []
-        from chitchat.domain.vibesmith_persona import RelationshipState
+        dynamic_states: list[DynamicCharacterState] = []
+        active_persona_ids: list[str] = []
         for persona_id in json.loads(cp.ai_persona_ids_json):
-            persona = self._repos.ai_personas.get_by_id(persona_id)
-            if persona is None or not persona.enabled:
-                raise ValueError(f"활성 AIPersona를 찾을 수 없습니다: {persona_id}")
-            initial_relationship = RelationshipState()
-            try:
-                source = json.loads(persona.source_persona_json or "{}")
-                raw_relationship = source.get("social_model", {}).get("relationship_state")
-                if isinstance(raw_relationship, dict):
-                    initial_relationship = RelationshipState.model_validate(raw_relationship)
-            except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                raise ValueError(f"AIPersona source 관계 상태가 유효하지 않습니다: {persona_id}") from exc
-            dynamic_states.append(engine.create_initial_state(
-                persona_id, row.id, initial_relationship,
-            ))
+            dynamic_states.append(self._build_initial_dynamic_state(persona_id, row.id))
+            active_persona_ids.append(persona_id)
+        # FD-05 / HIGH-04: 신규 세션 생성 시 SceneState.present_character_ids를 활성 AI 페르소나 ID로 초기화
+        scene = SceneState(
+            session_id=row.id,
+            present_character_ids=active_persona_ids,
+            updated_at_iso=now,
+        )
         return self._repos.chat_sessions.create_with_scene(row, scene, dynamic_states)
 
     def get_session(self, id_: str) -> ChatSessionRow | None:
@@ -131,6 +198,11 @@ class ChatService:
     def get_message(self, message_id: str) -> ChatMessageRow | None:
         return self._repos.chat_messages.get_by_id(message_id)
 
+    def get_turn_result_status(self, assistant_message_id: str) -> str | None:
+        """어시스턴트 메시지에 연결된 TurnResult의 analysis_status를 반환한다."""
+        row = self._repos.turn_results.get_by_assistant_message_id(assistant_message_id)
+        return row.analysis_status if row is not None else None
+
     def get_available_chat_profiles(self) -> list[ChatProfileRow]:
         """사용 가능한 채팅 프로필 목록을 반환한다."""
         return self._repos.chat_profiles.get_all()
@@ -142,12 +214,12 @@ class ChatService:
     def delete_session(self, session_id: str) -> bool:
         """[v0.1.2] 채팅 세션과 관련 메시지를 삭제한다.
 
-        세션 삭제 시 해당 세션의 모든 메시지도 함께 삭제된다.
+        FD-09 / MED-03: 락을 보유한 상태에서 _session_locks를 제거하는 경합을 막기 위해
+        _session_locks 정리는 close_and_delete_session의 락 해제 이후 수행한다.
         """
         deleted = self._repos.chat_sessions.delete_graph(session_id)
         if deleted:
             self._ws_capabilities.pop(session_id, None)
-            self._session_locks.pop(session_id, None)
             self._session_frame_limiters.pop(session_id, None)
             self._session_pending_turns.pop(session_id, None)
         return deleted
@@ -155,6 +227,7 @@ class ChatService:
     async def close_and_delete_session(self, session_id: str) -> bool:
         """새 turn을 차단하고 session lock 안에서 graph를 삭제한다."""
         self._closing_sessions.add(session_id)
+        deleted = False
         try:
             task = self._session_tasks.get(session_id)
             if task is not None and not task.done():
@@ -164,9 +237,14 @@ class ChatService:
                 except asyncio.CancelledError:
                     pass
             async with self._session_locks[session_id]:
-                return self.delete_session(session_id)
+                deleted = self.delete_session(session_id)
+                return deleted
         finally:
             self._closing_sessions.discard(session_id)
+            if deleted:
+                lock = self._session_locks.get(session_id)
+                if lock is not None and not lock.locked():
+                    self._session_locks.pop(session_id, None)
 
     def acquire_ws_connection(self, session_id: str, *, limit: int = 2) -> None:
         if self._session_ws_connections[session_id] >= limit:
@@ -263,14 +341,15 @@ class ChatService:
 
             provider_messages: list[dict[str, str]] = []
             provider_used = 0
+            # FD-01 / CRIT-01: 스냅샷 조립 지역 변수를 msg_content로 분리하여 파라미터 content(어시스턴트 응답 원문) 섀도잉 방지
             for message in prompt_snapshot.messages:
                 encoded = message.content.encode("utf-8")
                 remaining = 64 * 1024 - provider_used
                 if remaining <= 0:
                     break
-                content = encoded[: min(16 * 1024, remaining)].decode("utf-8", errors="ignore")
-                provider_messages.append({"role": message.role, "content": content})
-                provider_used += len(content.encode("utf-8"))
+                msg_content = encoded[: min(16 * 1024, remaining)].decode("utf-8", errors="ignore")
+                provider_messages.append({"role": message.role, "content": msg_content})
+                provider_used += len(msg_content.encode("utf-8"))
             snapshot = {
                 "chat_profile_id": chat_profile_id,
                 "user_persona_id": user_persona_id,
@@ -331,14 +410,15 @@ class ChatService:
         if capability is None:
             raise ValueError("모델 capability cache가 없습니다.")
         settings = json.loads(mp.settings_json)
-        rows = self._repos.chat_messages.get_recent_by_session(session_id, limit=64)
+        # FD-05 / MED-04: 실실행(_start_stream_unlocked)과 동일한 기본값(최근 63건, max_output_tokens=2048) 정렬
+        rows = self._repos.chat_messages.get_recent_by_session(session_id, limit=63)
         return self._prompt_svc.build_prompt(
             chat_profile_id=session.chat_profile_id,
             user_persona_id=session.user_persona_id,
             history_messages=[(row.role, row.content) for row in rows],
             current_input=content,
             context_budget=capability.context_window_tokens or 8192,
-            max_output_tokens=settings.get("max_output_tokens", 1024),
+            max_output_tokens=settings.get("max_output_tokens", 2048),
             history_message_ids=[row.id for row in rows],
             session_id=session_id,
         )
@@ -352,12 +432,18 @@ class ChatService:
         on_finish: OnFinishCallback,
         on_error: OnErrorCallback,
         user_message_id: str | None = None,
+        on_analyzing: OnAnalyzingCallback | None = None,
     ) -> None:
         """한 세션의 Provider/후처리 턴을 single-writer로 직렬화한다."""
         async with self._session_locks[session_id]:
-            await self._start_stream_unlocked(
-                session_id, on_chunk, on_finish, on_error, user_message_id,
-            )
+            if on_analyzing is not None:
+                await self._start_stream_unlocked(
+                    session_id, on_chunk, on_finish, on_error, user_message_id, on_analyzing,
+                )
+            else:
+                await self._start_stream_unlocked(
+                    session_id, on_chunk, on_finish, on_error, user_message_id,
+                )
 
     async def start_user_turn(
         self,
@@ -366,6 +452,7 @@ class ChatService:
         on_chunk: OnChunkCallback,
         on_finish: OnFinishCallback,
         on_error: OnErrorCallback,
+        on_analyzing: OnAnalyzingCallback | None = None,
     ) -> None:
         """frame acceptance 이후 user save부터 post-turn까지 인과 순서로 직렬화한다."""
         if session_id in self._closing_sessions:
@@ -376,18 +463,26 @@ class ChatService:
             return
         self._session_pending_turns[session_id] += 1
         current_task = asyncio.current_task()
-        if current_task is not None:
-            self._session_tasks[session_id] = current_task
         try:
+            # FD-09 / MED-03: _session_tasks 등록을 _session_locks 획득 내부로 이동해 덮어쓰기 경합 제거
             async with self._session_locks[session_id]:
-                user_message = self.save_user_message(session_id, content)
-                await self._start_stream_unlocked(
-                    session_id, on_chunk, on_finish, on_error, user_message.id,
-                )
+                if current_task is not None:
+                    self._session_tasks[session_id] = current_task
+                try:
+                    user_message = self.save_user_message(session_id, content)
+                    if on_analyzing is not None:
+                        await self._start_stream_unlocked(
+                            session_id, on_chunk, on_finish, on_error, user_message.id, on_analyzing,
+                        )
+                    else:
+                        await self._start_stream_unlocked(
+                            session_id, on_chunk, on_finish, on_error, user_message.id,
+                        )
+                finally:
+                    if self._session_tasks.get(session_id) is current_task:
+                        self._session_tasks.pop(session_id, None)
         finally:
             self._session_pending_turns[session_id] -= 1
-            if self._session_tasks.get(session_id) is current_task:
-                self._session_tasks.pop(session_id, None)
 
     async def _start_stream_unlocked(
         self,
@@ -396,6 +491,7 @@ class ChatService:
         on_finish: OnFinishCallback,
         on_error: OnErrorCallback,
         user_message_id: str | None,
+        on_analyzing: OnAnalyzingCallback | None = None,
     ) -> None:
         """스트리밍을 시작한다.
 
@@ -454,7 +550,7 @@ class ChatService:
             # [v0.1.4] 잘린 메시지 ID 추적을 위해 ID 리스트 추출
             history_ids = [m.id for m in history_rows]
 
-            # 프롬프트 조립
+            # 프롬프트 조립 (FD-12: capability.supported_parameters 필터링 + max_output_tokens 클램핑)
             settings = json.loads(mp.settings_json)
             capability = self._repos.model_cache.get_by_provider_model(
                 mp.provider_profile_id, mp.model_id,
@@ -462,26 +558,19 @@ class ChatService:
             if capability is None:
                 raise ValueError("모델 capability cache가 없습니다.")
             context_budget = capability.context_window_tokens or 8192
-            max_output = settings.get("max_output_tokens", 2048)
+            raw_max_output = int(settings.get("max_output_tokens", 2048))
+            if capability.max_output_tokens is not None:
+                max_output = max(1, min(raw_max_output, capability.max_output_tokens))
+            else:
+                max_output = max(1, raw_max_output)
 
-            assembled = self._prompt_svc.build_prompt(
-                chat_profile_id=session.chat_profile_id,
-                user_persona_id=session.user_persona_id,
-                history_messages=history,
-                current_input=current_user.content,
-                context_budget=context_budget,
-                max_output_tokens=max_output,
-                history_message_ids=history_ids,
-                session_id=session_id,
-            )
-
-            messages = [ChatCompletionMessage(role=m.role, content=m.content) for m in assembled.messages]
-            gen_settings = ModelGenerationSettings(**{k: v for k, v in settings.items()
-                if k in ModelGenerationSettings.model_fields})
-            request = ChatCompletionRequest(
-                provider_profile_id=prov.id,
-                model_id=mp.model_id, messages=messages, settings=gen_settings,
-            )
+            try:
+                raw_supported = json.loads(capability.supported_parameters_json or "[]")
+                supported_params: set[str] = {
+                    str(p) for p in raw_supported if isinstance(p, str)
+                } if isinstance(raw_supported, list) else set()
+            except (json.JSONDecodeError, TypeError):
+                supported_params = set()
 
             # Provider 프로필 데이터
             from chitchat.domain.provider_contracts import ProviderProfileData
@@ -490,28 +579,86 @@ class ChatService:
                 base_url=prov.base_url, secret_ref=prov.secret_ref,
                 timeout_seconds=prov.timeout_seconds,
             )
+            filtered_settings: dict[str, Any] = {}
+            for k, v in settings.items():
+                if k not in ModelGenerationSettings.model_fields:
+                    continue
+                if k == "max_output_tokens":
+                    filtered_settings[k] = max_output
+                    continue
+                if supported_params and k not in supported_params:
+                    continue
+                filtered_settings[k] = v
+            filtered_settings["max_output_tokens"] = max_output
+            gen_settings = ModelGenerationSettings(**filtered_settings)
+            stream_enabled = bool(UserPreferences.instance().streaming_enabled)
 
-            # 스트리밍 실행
+            # 스트리밍 실행 (FD-05 / HIGH-01: Provider 400 컨텍스트 초과 시 히스토리/로어북 50% 축소 후 1회 재시도)
             adapter = self._providers.get(prov.provider_kind)  # type: ignore[arg-type]
             full_text = ""
             last_usage: dict[str, object] | None = None
+            attempt_history = history
+            attempt_history_ids = history_ids
+            attempt_lore_max_tokens = 3000
+            attempt_world_max_tokens = 5000
+            assembled: AssembledPrompt | None = None
 
-            stream = adapter.stream_chat(profile_data, request, api_key)
-            async with asyncio.timeout(prov.timeout_seconds):
+            for attempt in range(2):
+                assembled = self._prompt_svc.build_prompt(
+                    chat_profile_id=session.chat_profile_id,
+                    user_persona_id=session.user_persona_id,
+                    history_messages=attempt_history,
+                    current_input=current_user.content,
+                    context_budget=context_budget,
+                    max_output_tokens=max_output,
+                    history_message_ids=attempt_history_ids,
+                    session_id=session_id,
+                    lorebook_max_tokens=attempt_lore_max_tokens,
+                    worldbook_max_tokens=attempt_world_max_tokens,
+                )
+                messages = [ChatCompletionMessage(role=m.role, content=m.content) for m in assembled.messages]
+                request = ChatCompletionRequest(
+                    provider_profile_id=prov.id,
+                    model_id=mp.model_id,
+                    messages=messages,
+                    settings=gen_settings,
+                    stream=stream_enabled,
+                )
+                full_text = ""
+                last_usage = None
                 try:
-                    async for chunk in stream:
-                        full_text += chunk.delta
-                        if len(full_text.encode("utf-8")) > 2 * 1024 * 1024:
-                            raise ValueError("Provider 출력이 UTF-8 2 MiB 상한을 초과했습니다.")
-                        on_chunk(chunk.delta)
-                        if chunk.usage:
-                            last_usage = chunk.usage
-                        if chunk.finish_reason:
-                            break
-                finally:
-                    close = getattr(stream, "aclose", None)
-                    if close is not None:
-                        await close()
+                    stream = adapter.stream_chat(profile_data, request, api_key)
+                    async with asyncio.timeout(prov.timeout_seconds):
+                        try:
+                            async for chunk in stream:
+                                if chunk.delta:
+                                    full_text += chunk.delta
+                                    if len(full_text.encode("utf-8")) > 2 * 1024 * 1024:
+                                        raise ValueError("Provider 출력이 UTF-8 2 MiB 상한을 초과했습니다.")
+                                    on_chunk(chunk.delta)
+                                if chunk.usage:
+                                    last_usage = chunk.usage
+                        finally:
+                            close = getattr(stream, "aclose", None)
+                            if close is not None:
+                                await close()
+                    break
+                except Exception as stream_exc:
+                    if attempt == 0 and not full_text and _is_context_overflow_error(stream_exc):
+                        logger.warning(
+                            "Provider 컨텍스트 초과 감지(%s) — 컨텍스트 50%% 축소 후 1회 재시도합니다.",
+                            type(stream_exc).__name__,
+                        )
+                        if attempt_history:
+                            drop_count = max(1, len(attempt_history) // 2)
+                            attempt_history = attempt_history[drop_count:]
+                            attempt_history_ids = attempt_history_ids[drop_count:]
+                        else:
+                            # R2-H06: 히스토리가 비어 있을 때는 worldbook 예산도 50% 축소
+                            attempt_world_max_tokens = max(500, attempt_world_max_tokens // 2)
+                        attempt_lore_max_tokens = max(500, attempt_lore_max_tokens // 2)
+                        continue
+                    raise
 
             if not full_text.strip():
                 raise ValueError("Provider 응답이 비어 있어 턴을 완료할 수 없습니다.")
@@ -519,6 +666,10 @@ class ChatService:
             # 어시스턴트 메시지 저장
             # [v1.0.0] 저장된 메시지 ID를 on_finish에 전달하여 Inspector가 스냅샷을 조회할 수 있게 한다
             saved_msg = self.save_assistant_message(session_id, full_text, assembled, last_usage)
+
+            # FD-02: AI 응답 DB 커밋 직후 후처리 진입(analyzing) 이벤트 송신
+            if on_analyzing is not None:
+                on_analyzing(saved_msg.id)
 
             # [v1.2.0] 동적 상태 및 장면 상태 통합 후처리 프로세스 실행
             # user 메시지와 assistant 메시지 ID를 확보하여 후처리 엔진 호출
@@ -543,9 +694,9 @@ class ChatService:
             on_finish(full_text, last_usage, saved_msg.id, turn_result_status, scene_revision)
 
         except asyncio.CancelledError:
-            # 사용자가 취소함 → streaming → stopped
+            # 사용자가 취소함 → streaming → stopped (R2-H07: streaming 상태일 때만 전이 가드)
             session = self._repos.chat_sessions.get_by_id(session_id)
-            if session:
+            if session and session.status == "streaming":
                 self._transition(session, "stopped")
             on_error("스트리밍이 취소되었습니다.")
         except Exception as exc:
@@ -599,7 +750,14 @@ class ChatService:
                 dynamic_state_updates=updated_states
             )
 
-            # 3. scene_revision 결정
+            # 3. FD-11: 64메시지 초과 장기 세션의 롤링 누적 요약 갱신 (비차단)
+            if self._repos.chat_messages.count_by_session(session_id) > 64:
+                try:
+                    self.refresh_rolling_digest(session_id)
+                except Exception:
+                    logger.warning("롤링 누적 요약 갱신 실패 (비차단)", exc_info=True)
+
+            # 4. scene_revision 결정
             if turn_result.analysis_status == "applied" and next_scene:
                 scene_rev = next_scene.revision
             else:
@@ -655,3 +813,495 @@ class ChatService:
                 logger.exception("durable failed TurnResult 보상 기록 실패")
             scene_row = self._repos.scene_states.get_by_session_id(session_id)
             return "failed", scene_row.revision if scene_row else 1
+
+    def refresh_rolling_digest(self, session_id: str) -> str:
+        """FD-11: 64메시지(32턴) 초과 장기 세션에서 윈도우 밖 오래된 턴 요약을 rolling_digest(<=1200자)로 압축 저장한다."""
+        scene_row = self._repos.scene_states.get_by_session_id(session_id)
+        if scene_row is None:
+            return ""
+        scene = decode_scene_state(scene_row.state_blob, expected_session_id=session_id)
+        total_messages = self._repos.chat_messages.count_by_session(session_id)
+        if total_messages <= 64:
+            return scene.rolling_digest
+
+        # R2-M02: 스냅샷 blob을 제외한 경량 조회 사용
+        turn_results = self._repos.turn_results.get_summaries_by_session_id(session_id)
+        overflow_turns = max(1, (total_messages - 64 + 1) // 2)
+        older_count = max(overflow_turns, len(turn_results) - 32)
+        older_rows = turn_results[:older_count]
+
+        entries: list[str] = []
+        for idx, tr_row in enumerate(older_rows, start=1):
+            try:
+                tr_data = json.loads(tr_row.result_json or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            summary = str(tr_data.get("summary") or "").strip()
+            if not summary or summary.startswith("[분석 실패]") or summary.startswith("[후처리 "):
+                continue
+            t_num = tr_data.get("turn_number", idx)
+            entries.append(f"T{t_num}: {summary}")
+
+        if not entries:
+            return scene.rolling_digest
+
+        # R2-M01: 균형 슬라이딩 요약 — 전체가 1200자 이내면 전량 유지, 초과 시 초기 앵커(~400자) + 최신 유실 구간(~780자) 유지
+        full_joined = " | ".join(entries)
+        if len(full_joined) <= 1200:
+            digest = full_joined
+        else:
+            anchor_budget = 400
+            anchor_parts: list[str] = []
+            anchor_used = 0
+            anchor_end_idx = 0
+            for idx, entry in enumerate(entries):
+                sep = 3 if anchor_parts else 0
+                if anchor_used + sep + len(entry) <= anchor_budget:
+                    anchor_parts.append(entry)
+                    anchor_used += sep + len(entry)
+                    anchor_end_idx = idx + 1
+                else:
+                    if not anchor_parts:
+                        anchor_parts.append(entry[: anchor_budget - 1].rstrip() + "…")
+                        anchor_used = len(anchor_parts[0])
+                        anchor_end_idx = 1
+                    break
+
+            bridge = " | … | "
+            tail_budget = max(100, 1200 - anchor_used - len(bridge))
+            tail_parts: list[str] = []
+            tail_used = 0
+            for entry in reversed(entries[anchor_end_idx:]):
+                sep = 3 if tail_parts else 0
+                if tail_used + sep + len(entry) <= tail_budget:
+                    tail_parts.insert(0, entry)
+                    tail_used += sep + len(entry)
+                else:
+                    if not tail_parts:
+                        tail_parts.append(entry[: tail_budget - 1].rstrip() + "…")
+                    break
+
+            if tail_parts:
+                digest = (" | ".join(anchor_parts) + bridge + " | ".join(tail_parts))[:1200]
+            else:
+                digest = " | ".join(anchor_parts)[:1200]
+
+        if digest != scene.rolling_digest:
+            scene.rolling_digest = digest
+            scene_row.state_blob = encode_scene_state(scene)
+            scene_row.updated_at = datetime.now(timezone.utc).isoformat()
+            self._repos.scene_states.upsert(scene_row)
+        return digest
+
+    # --- FD-10: 플레이어 제어 (되감기, 재생성, 후처리 재시도, 수동 상태 편집, 초기화, 프로필 전환) ---
+
+    def _check_session_not_busy_fast(self, session_id: str) -> None:
+        """R2-M04: 스트리밍 또는 락 점유 중인 세션에 대한 FD-10 REST 요청을 대기 없이 즉시 HTTP 409로 거부한다."""
+        lock = self._session_locks.get(session_id)
+        if lock is not None and lock.locked():
+            raise SessionConflictError("세션이 스트리밍 또는 다른 작업을 처리 중입니다.")
+        session = self._repos.chat_sessions.get_by_id(session_id)
+        if session is None:
+            raise LookupError("세션을 찾을 수 없습니다.")
+        if session.status == "streaming":
+            raise SessionConflictError("스트리밍 중에는 세션 상태를 변경할 수 없습니다.")
+
+    def _require_editable_session(self, session_id: str) -> ChatSessionRow:
+        session = self._repos.chat_sessions.get_by_id(session_id)
+        if session is None:
+            raise LookupError("세션을 찾을 수 없습니다.")
+        if session.status == "streaming":
+            raise SessionConflictError("스트리밍 중에는 세션 상태를 변경할 수 없습니다.")
+        return session
+
+    async def rewind_session(
+        self,
+        session_id: str,
+        message_id: str,
+        *,
+        include_target: bool = True,
+    ) -> dict[str, Any]:
+        """FD-10/R2-M04: 지정 message_id 이후(include_target 포함 여부) 메시지·턴 결과를 삭제하고 직전 스냅샷으로 복원한다."""
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            self._require_editable_session(session_id)
+            all_msgs = self._repos.chat_messages.get_by_session(session_id)
+            target_idx = next((idx for idx, m in enumerate(all_msgs) if m.id == message_id), None)
+            if target_idx is None:
+                raise LookupError("되감기 대상 메시지를 찾을 수 없습니다.")
+            start_idx = target_idx if include_target else target_idx + 1
+            # R2-M04: assistant 메시지 기준 include_target=True 되감기 시 쌍을 이룬 user 메시지도 함께 제거(고아 user 방지)
+            if include_target and all_msgs[target_idx].role == "assistant":
+                tr_for_target = self._repos.turn_results.get_by_assistant_message_id(message_id)
+                paired_user_idx: int | None = None
+                if tr_for_target is not None:
+                    paired_user_idx = next(
+                        (idx for idx, m in enumerate(all_msgs[:target_idx]) if m.id == tr_for_target.user_message_id),
+                        None,
+                    )
+                if paired_user_idx is None and target_idx > 0 and all_msgs[target_idx - 1].role == "user":
+                    paired_user_idx = target_idx - 1
+                if paired_user_idx is not None:
+                    start_idx = paired_user_idx
+            delete_msgs = all_msgs[start_idx:]
+            if not delete_msgs:
+                scene_row = self._repos.scene_states.get_by_session_id(session_id)
+                return {
+                    "session_id": session_id,
+                    "deleted_messages": 0,
+                    "deleted_turn_results": 0,
+                    "scene_revision": scene_row.revision if scene_row else 1,
+                    "restored_from_snapshot": False,
+                }
+            delete_ids = [m.id for m in delete_msgs]
+            delete_id_set = set(delete_ids)
+
+            # 삭제 대상 중 가장 이른 TurnResult의 pre-turn 스냅샷을 탐색
+            turn_results = self._repos.turn_results.get_by_session_id(session_id)
+            earliest_snapshot: TurnResultRow | None = next(
+                (
+                    tr for tr in turn_results
+                    if tr.user_message_id in delete_id_set or tr.assistant_message_id in delete_id_set
+                ),
+                None,
+            )
+            del_msgs, del_trs, scene_rev, restored = self._repos.rollback_messages_and_restore_snapshot(
+                session_id=session_id,
+                delete_message_ids=delete_ids,
+                pre_scene_blob=earliest_snapshot.pre_scene_blob if earliest_snapshot else None,
+                pre_dynamic_blobs_json=earliest_snapshot.pre_dynamic_blobs_json if earliest_snapshot else None,
+            )
+            return {
+                "session_id": session_id,
+                "deleted_messages": del_msgs,
+                "deleted_turn_results": del_trs,
+                "scene_revision": scene_rev,
+                "restored_from_snapshot": restored,
+            }
+
+    async def regenerate_message(
+        self,
+        session_id: str,
+        message_id: str,
+        *,
+        override_content: str | None = None,
+    ) -> dict[str, Any]:
+        """FD-10: 마지막 어시스턴트 턴을 직전 스냅샷으로 원자적 롤백하고 재전송할 사용자 입력을 반환한다."""
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            self._require_editable_session(session_id)
+            all_msgs = self._repos.chat_messages.get_by_session(session_id)
+            if not all_msgs:
+                raise LookupError("세션에 메시지가 없습니다.")
+            last_asst = next((m for m in reversed(all_msgs) if m.role == "assistant"), None)
+            if last_asst is None or last_asst.id != message_id:
+                raise ValueError("가장 최근 어시스턴트 메시지만 재생성할 수 있습니다.")
+
+            tr_row = self._repos.turn_results.get_by_assistant_message_id(message_id)
+            asst_idx = next(idx for idx, m in enumerate(all_msgs) if m.id == message_id)
+            paired_user: ChatMessageRow | None = None
+            if tr_row is not None:
+                paired_user = next((m for m in all_msgs if m.id == tr_row.user_message_id), None)
+            if paired_user is None:
+                paired_user = next(
+                    (m for m in reversed(all_msgs[:asst_idx]) if m.role == "user"),
+                    None,
+                )
+            if paired_user is None:
+                raise ValueError("재생성할 어시스턴트 메시지의 원본 사용자 메시지를 찾을 수 없습니다.")
+
+            user_content = override_content if (override_content and override_content.strip()) else paired_user.content
+            delete_ids = [m.id for m in all_msgs[all_msgs.index(paired_user):]]
+            _del_m, _del_tr, scene_rev, restored = self._repos.rollback_messages_and_restore_snapshot(
+                session_id=session_id,
+                delete_message_ids=delete_ids,
+                pre_scene_blob=tr_row.pre_scene_blob if tr_row else None,
+                pre_dynamic_blobs_json=tr_row.pre_dynamic_blobs_json if tr_row else None,
+            )
+            return {
+                "session_id": session_id,
+                "rolled_back_message_id": message_id,
+                "user_content": user_content,
+                "scene_revision": scene_rev,
+                "restored_from_snapshot": restored,
+            }
+
+    async def retry_turn_analysis(
+        self, session_id: str, message_id: str,
+    ) -> TurnResultRow:
+        """FD-10/R2-H03: 최신 어시스턴트 턴의 failed/partial 후처리를 재실행하고 CAS 적용한다."""
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            self._require_editable_session(session_id)
+            if not self._pta:
+                raise ValueError("PostTurnAnalyzer가 설정되어 있지 않습니다.")
+            asst_msg = self._repos.chat_messages.get_by_id(message_id)
+            if asst_msg is None or asst_msg.session_id != session_id or asst_msg.role != "assistant":
+                raise LookupError("어시스턴트 메시지를 찾을 수 없습니다.")
+
+            all_msgs = self._repos.chat_messages.get_by_session(session_id)
+            # R2-H03: 과거 턴 재분석 시 최신 상태·스냅샷 체인 오염을 막기 위해 최신 어시스턴트 턴만 허용
+            last_asst = next((m for m in reversed(all_msgs) if m.role == "assistant"), None)
+            if last_asst is None or last_asst.id != message_id:
+                raise ValueError(
+                    "가장 최근 어시스턴트 턴만 재분석할 수 있습니다. 과거 턴을 수정하려면 되감기(rewind)를 사용하세요."
+                )
+
+            existing_tr = self._repos.turn_results.get_by_assistant_message_id(message_id)
+            if existing_tr is not None and existing_tr.analysis_status not in {"failed", "partial"}:
+                raise ValueError("이미 성공 처리된 턴은 재분석할 수 없습니다.")
+
+            asst_idx = next((idx for idx, m in enumerate(all_msgs) if m.id == message_id), None)
+            if asst_idx is None:
+                raise LookupError("메시지를 찾을 수 없습니다.")
+            user_msg: ChatMessageRow | None = None
+            if existing_tr is not None:
+                user_msg = self._repos.chat_messages.get_by_id(existing_tr.user_message_id)
+            if user_msg is None:
+                user_msg = next((m for m in reversed(all_msgs[:asst_idx]) if m.role == "user"), None)
+            if user_msg is None:
+                raise ValueError("대응하는 사용자 메시지를 찾을 수 없습니다.")
+
+            turn_number = sum(1 for m in all_msgs[: asst_idx + 1] if m.role == "assistant")
+
+            # R2-H03: partial 턴은 1차 시도에서 DynamicState가 이미 커밋되었으므로 pre_dynamic_blobs_json으로 선복원해 이중 누적 차단
+            if (
+                existing_tr is not None
+                and existing_tr.analysis_status == "partial"
+                and existing_tr.pre_dynamic_blobs_json is not None
+            ):
+                self._repos.restore_dynamic_snapshot(
+                    session_id=session_id,
+                    pre_dynamic_blobs_json=existing_tr.pre_dynamic_blobs_json,
+                    restored_turn_number=max(0, turn_number - 1),
+                )
+
+            async with asyncio.timeout(POST_TURN_TIMEOUT_SECONDS):
+                turn_result, next_scene, updated_states = await self._pta.analyze_turn(
+                    session_id=session_id,
+                    user_msg_id=user_msg.id,
+                    assistant_msg_id=asst_msg.id,
+                    user_text=user_msg.content,
+                    assistant_text=asst_msg.content,
+                    turn_number=turn_number,
+                )
+            self._repos.apply_post_turn_result(
+                turn_result=turn_result,
+                next_scene_state=next_scene,
+                dynamic_state_updates=updated_states,
+                replace_existing=True,
+            )
+            saved_tr = self._repos.turn_results.get_by_assistant_message_id(message_id)
+            if saved_tr is None:
+                raise RuntimeError("재분석 결과 저장 후 조회에 실패했습니다.")
+            return saved_tr
+
+    async def update_scene_state_manual(
+        self,
+        session_id: str,
+        *,
+        expected_revision: int,
+        updates: dict[str, Any],
+    ) -> SceneState:
+        """FD-10/R2-M05: SQL CAS(expected_revision) 및 present_character_ids 검증 후 SceneState를 수동 갱신한다."""
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            session = self._require_editable_session(session_id)
+            scene_row = self._repos.scene_states.get_by_session_id(session_id)
+            if scene_row is None:
+                raise LookupError("장면 상태를 찾을 수 없습니다.")
+            if scene_row.revision != expected_revision:
+                raise SessionConflictError(
+                    f"SceneState revision 충돌: expected={expected_revision}, current={scene_row.revision}"
+                )
+            # R2-M05: present_character_ids가 현재 세션 ChatProfile의 활성 페르소나인지 검증
+            if "present_character_ids" in updates and updates["present_character_ids"] is not None:
+                cp = self._repos.chat_profiles.get_by_id(session.chat_profile_id)
+                allowed_ids = set(json.loads(cp.ai_persona_ids_json or "[]")) if cp else set()
+                for cid in updates["present_character_ids"]:
+                    persona = self._repos.ai_personas.get_by_id(cid)
+                    if persona is None or not persona.enabled or cid not in allowed_ids:
+                        raise ValueError(f"현재 세션에 존재하지 않거나 비활성화된 character_id입니다: {cid}")
+
+            current = decode_scene_state(scene_row.state_blob, expected_session_id=session_id)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            merged = current.model_dump()
+            for field in (
+                "location", "time_label", "present_character_ids", "situation_summary",
+                "active_events", "active_facts", "unresolved_hooks", "scene_flags", "rolling_digest",
+            ):
+                if field in updates and updates[field] is not None:
+                    merged[field] = updates[field]
+            merged["revision"] = current.revision + 1
+            merged["updated_at_iso"] = now_iso
+            next_scene = SceneState.model_validate(merged)
+
+            updated = self._repos.cas_update_scene_state(
+                session_id=session_id,
+                expected_revision=expected_revision,
+                next_scene=next_scene,
+            )
+            if not updated:
+                raise SessionConflictError("SceneState revision CAS 충돌이 발생했습니다.")
+            return next_scene
+
+    async def update_dynamic_state_manual(
+        self,
+        session_id: str,
+        character_id: str,
+        *,
+        expected_version: int,
+        updates: dict[str, Any],
+    ) -> DynamicCharacterState:
+        """FD-10/R2-M05: SQL CAS(expected_version) 및 topic_comfort 32개 상한 검증 후 DynamicCharacterState를 수동 갱신한다."""
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            self._require_editable_session(session_id)
+            ds_row = self._repos.dynamic_states.get_by_character_session(character_id, session_id)
+            if ds_row is None:
+                raise LookupError("캐릭터 동적 상태를 찾을 수 없습니다.")
+            if ds_row.version != expected_version:
+                raise SessionConflictError(
+                    f"DynamicState version 충돌: expected={expected_version}, current={ds_row.version}"
+                )
+            engine = self._dse or DynamicStateEngine()
+            state = engine.decompress_state(
+                ds_row.state_blob,
+                expected_character_id=character_id,
+                expected_session_id=session_id,
+            )
+            rel_updates = updates.get("relationship_state")
+            if isinstance(rel_updates, dict):
+                rel_data = state.relationship_state.model_dump()
+                for axis, val in rel_updates.items():
+                    if axis in rel_data and axis != "topic_comfort" and isinstance(val, int) and not isinstance(val, bool):
+                        rel_data[axis] = max(0, min(100, val))
+                from chitchat.domain.vibesmith_persona import RelationshipState
+                state.relationship_state = RelationshipState.model_validate(rel_data)
+            topic_updates = updates.get("topic_comfort")
+            if isinstance(topic_updates, dict):
+                if len(topic_updates) > 32:
+                    raise ValueError("topic_comfort는 최대 32개 주제까지만 허용됩니다.")
+                cleaned_topics: dict[str, int] = {}
+                for topic, score in topic_updates.items():
+                    t_key = str(topic).strip()
+                    if t_key and isinstance(score, int) and not isinstance(score, bool):
+                        cleaned_topics[t_key[:80]] = max(0, min(100, score))
+                if len(cleaned_topics) > 32:
+                    raise ValueError("topic_comfort는 최대 32개 주제까지만 허용됩니다.")
+                state.relationship_state.topic_comfort = cleaned_topics
+            if updates.get("current_emotional_state") is not None:
+                state.current_emotional_state = str(updates["current_emotional_state"]).strip()[:500]
+            if "active_defense_strategy" in updates:
+                raw_def = updates["active_defense_strategy"]
+                state.active_defense_strategy = "" if raw_def is None else str(raw_def).strip()[:500]
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            state.version += 1
+            state.updated_at_iso = now_iso
+            updated = self._repos.cas_update_dynamic_state(
+                character_id=character_id,
+                session_id=session_id,
+                expected_version=expected_version,
+                next_state=state,
+            )
+            if not updated:
+                raise SessionConflictError("DynamicState version CAS 충돌이 발생했습니다.")
+            return state
+
+    async def reset_session_state(
+        self, session_id: str, *, scope: str = "all",
+    ) -> dict[str, Any]:
+        """FD-10/R2-H01: 단일 트랜잭션에서 지정 범위(scene|dynamic|all) 상태와 모든 MemoryRow·비활성 캐릭터를 초기화한다."""
+        if scope not in {"scene", "dynamic", "all"}:
+            raise ValueError("scope는 'scene', 'dynamic', 'all' 중 하나여야 합니다.")
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            session = self._require_editable_session(session_id)
+            cp = self._repos.chat_profiles.get_by_id(session.chat_profile_id)
+            persona_ids = json.loads(cp.ai_persona_ids_json) if cp else []
+            active_persona_ids = [
+                pid for pid in persona_ids
+                if (p := self._repos.ai_personas.get_by_id(pid)) is not None and p.enabled
+            ]
+            initial_dynamic_states = (
+                [self._build_initial_dynamic_state(pid, session_id) for pid in active_persona_ids]
+                if scope in {"dynamic", "all"}
+                else []
+            )
+            scene_rev, reset_char_ids = self._repos.reset_session_states_tx(
+                session_id=session_id,
+                reset_scene=scope in {"scene", "all"},
+                active_persona_ids=active_persona_ids,
+                reset_dynamic=scope in {"dynamic", "all"},
+                initial_dynamic_states=initial_dynamic_states,
+            )
+            return {
+                "session_id": session_id,
+                "scope": scope,
+                "scene_revision": scene_rev,
+                "reset_character_ids": reset_char_ids,
+            }
+
+    async def switch_session_profile(
+        self, session_id: str, chat_profile_id: str,
+    ) -> dict[str, Any]:
+        """FD-10: 세션 중도 ChatProfile 전환 및 신규 활성 캐릭터 DynamicState 초기 투영/SceneState 동기화."""
+        self._check_session_not_busy_fast(session_id)
+        async with self._session_locks[session_id]:
+            session = self._require_editable_session(session_id)
+            cp = self._repos.chat_profiles.get_by_id(chat_profile_id)
+            if cp is None:
+                raise LookupError("ChatProfile을 찾을 수 없습니다.")
+            persona_ids = json.loads(cp.ai_persona_ids_json)
+            active_persona_ids: list[str] = []
+            initialized_ids: list[str] = []
+            engine = self._dse or DynamicStateEngine()
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            for pid in persona_ids:
+                persona = self._repos.ai_personas.get_by_id(pid)
+                if persona is None or not persona.enabled:
+                    continue
+                active_persona_ids.append(pid)
+                if self._repos.dynamic_states.get_by_character_session(pid, session_id) is None:
+                    initial_state = self._build_initial_dynamic_state(pid, session_id)
+                    self._repos.dynamic_states.upsert(DynamicStateRow(
+                        id=new_id("state_"),
+                        character_id=pid,
+                        session_id=session_id,
+                        state_blob=engine.compress_state(initial_state),
+                        version=initial_state.version,
+                        turn_count=0,
+                        updated_at=now_iso,
+                    ))
+                    initialized_ids.append(pid)
+
+            session.chat_profile_id = chat_profile_id
+            session.updated_at = now_iso
+            self._repos.chat_sessions.upsert(session)
+
+            scene_row = self._repos.scene_states.get_by_session_id(session_id)
+            scene_rev = scene_row.revision if scene_row else 1
+            if scene_row is not None:
+                current_scene = decode_scene_state(scene_row.state_blob, expected_session_id=session_id)
+                if current_scene.present_character_ids != active_persona_ids:
+                    merged = current_scene.model_dump()
+                    merged["present_character_ids"] = active_persona_ids
+                    merged["revision"] = current_scene.revision + 1
+                    merged["updated_at_iso"] = now_iso
+                    next_scene = SceneState.model_validate(merged)
+                    scene_row.state_blob = encode_scene_state(next_scene)
+                    scene_row.revision = next_scene.revision
+                    scene_row.updated_at = now_iso
+                    self._repos.scene_states.upsert(scene_row)
+                    scene_rev = next_scene.revision
+
+            return {
+                "id": session.id,
+                "title": session.title,
+                "status": session.status,
+                "chat_profile_id": session.chat_profile_id,
+                "scene_revision": scene_rev,
+                "initialized_character_ids": initialized_ids,
+            }

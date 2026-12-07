@@ -28,10 +28,11 @@ def decode_scene_state(blob: bytes, *, expected_session_id: str | None = None) -
     if len(blob) > MAX_COMPRESSED_STATE_BYTES:
         raise SceneStateBlobError("SceneState 압축 크기가 상한을 초과합니다.")
     try:
+        # FD-09 / MED-05: 인코드와 동일하게 정확히 4 MiB까지 허용하고 > 4 MiB를 차단한다.
         raw = zstd.ZstdDecompressor().decompress(
-            blob, max_output_size=MAX_DECOMPRESSED_STATE_BYTES,
+            blob, max_output_size=MAX_DECOMPRESSED_STATE_BYTES + 1,
         )
-        if len(raw) >= MAX_DECOMPRESSED_STATE_BYTES:
+        if len(raw) > MAX_DECOMPRESSED_STATE_BYTES:
             raise SceneStateBlobError("SceneState 해제 크기가 상한을 초과합니다.")
         state = SceneState.model_validate_json(raw)
         if expected_session_id is not None and state.session_id != expected_session_id:

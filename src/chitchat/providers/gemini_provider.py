@@ -161,13 +161,13 @@ class GeminiProvider:
 
             # 메시지를 Gemini 형식으로 변환
             # system 메시지는 system_instruction으로, 나머지는 contents로 분리
-            system_instruction: str | None = None
+            system_parts: list[str] = []
             contents: list[genai_types.Content] = []
 
             for msg in request.messages:
                 if msg.role == "system":
-                    # 마지막 system 메시지를 system_instruction으로 사용
-                    system_instruction = msg.content
+                    if msg.content.strip():
+                        system_parts.append(msg.content)
                 else:
                     role = "user" if msg.role == "user" else "model"
                     contents.append(
@@ -176,19 +176,52 @@ class GeminiProvider:
                             parts=[genai_types.Part(text=msg.content)],
                         )
                     )
+            system_instruction: str | None = "\n\n".join(system_parts) if system_parts else None
 
             # 생성 설정 구성
-            gen_config = genai_types.GenerateContentConfig(
-                temperature=request.settings.temperature,
-                top_p=request.settings.top_p,
-                top_k=request.settings.top_k,
-                max_output_tokens=request.settings.max_output_tokens,
-                presence_penalty=request.settings.presence_penalty,
-                frequency_penalty=request.settings.frequency_penalty,
-                seed=request.settings.seed,
-                stop_sequences=request.settings.stop or None,
-                system_instruction=system_instruction,
-            )
+            config_kwargs: dict[str, Any] = {
+                "temperature": request.settings.temperature,
+                "top_p": request.settings.top_p,
+                "top_k": request.settings.top_k,
+                "max_output_tokens": request.settings.max_output_tokens,
+                "presence_penalty": request.settings.presence_penalty,
+                "frequency_penalty": request.settings.frequency_penalty,
+                "seed": request.settings.seed,
+                "stop_sequences": request.settings.stop or None,
+                "system_instruction": system_instruction,
+            }
+            if request.json_mode:
+                config_kwargs["response_mime_type"] = "application/json"
+            gen_config = genai_types.GenerateContentConfig(**config_kwargs)
+
+            # FD-12: stream=False 시 단일 generate_content 호출 지원 및 chunk.text 안전 가드
+            if not request.stream:
+                resp = await asyncio.to_thread(
+                    client.models.generate_content,
+                    model=request.model_id,
+                    contents=contents,
+                    config=gen_config,
+                )
+                try:
+                    text = resp.text or ""
+                except Exception:
+                    text = ""
+                finish_reason = None
+                if resp.candidates and resp.candidates[0].finish_reason:
+                    finish_reason = str(resp.candidates[0].finish_reason)
+                usage = None
+                if resp.usage_metadata:
+                    usage = {
+                        "prompt_tokens": resp.usage_metadata.prompt_token_count,
+                        "completion_tokens": resp.usage_metadata.candidates_token_count,
+                        "total_tokens": resp.usage_metadata.total_token_count,
+                    }
+                yield ChatStreamChunk(
+                    delta=text,
+                    finish_reason=finish_reason,
+                    usage=usage,
+                )
+                return
 
             # 스트리밍 응답 생성
             response_stream = await asyncio.to_thread(
@@ -210,7 +243,11 @@ class GeminiProvider:
                     has_chunk, chunk = await asyncio.to_thread(next_chunk)
                     if not has_chunk or chunk is None:
                         break
-                    text = chunk.text or ""
+                    # FD-12: 안전 필터 차단·메타데이터 전용 청크에서 chunk.text ValueError 방지
+                    try:
+                        text = chunk.text or ""
+                    except Exception:
+                        text = ""
                     finish_reason = None
                     if chunk.candidates and chunk.candidates[0].finish_reason:
                         finish_reason = str(chunk.candidates[0].finish_reason)
@@ -249,5 +286,7 @@ def _model_to_dict(model: Any) -> dict[str, Any]:
         "description": getattr(model, "description", ""),
         "input_token_limit": getattr(model, "input_token_limit", None),
         "output_token_limit": getattr(model, "output_token_limit", None),
-        "supported_generation_methods": getattr(model, "supported_generation_methods", []),
+        "supported_generation_methods": getattr(model, "supported_generation_methods", None) or [],
+        "supported_response_mime_types": getattr(model, "supported_response_mime_types", None) or [],
+        "supports_json_mode": getattr(model, "supports_json_mode", None),
     }

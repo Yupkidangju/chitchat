@@ -131,3 +131,20 @@ class TestCorsBypassValidation:
         with pytest.raises(ValidationError) as exc_info:
             AppSettings(cors_allow_origins=["http://evil.com"])
         assert "비-로컬 호스트" in str(exc_info.value)
+
+    def test_non_default_port_syncs_local_cors_origins(self) -> None:
+        """비기본 포트(예: 8001) 설정 시 로컬 Origin allowlist가 해당 포트에 맞게 동기화되는지 검증한다."""
+        from chitchat.config.settings import AppSettings
+
+        settings = AppSettings(port=8001)
+        assert settings.port == 8001
+        assert "http://127.0.0.1:8001" in settings.cors_allow_origins
+        assert "http://localhost:8001" in settings.cors_allow_origins
+        assert "http://localhost:8000" not in settings.cors_allow_origins
+
+    def test_explicit_cors_origins_override_is_preserved_for_custom_port(self) -> None:
+        """cors_allow_origins를 명시한 경우 비기본 포트 자동 동기화가 이를 덮어쓰지 않는지 검증한다."""
+        from chitchat.config.settings import AppSettings
+
+        settings = AppSettings(port=8001, cors_allow_origins=["http://localhost:8001"])
+        assert settings.cors_allow_origins == ["http://localhost:8001"]

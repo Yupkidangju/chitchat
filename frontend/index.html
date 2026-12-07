@@ -1,49 +1,60 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" data-theme="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="description" content="chitchat — VibeSmith 동적 페르소나 AI 롤플레이 채팅 플랫폼">
     <title>chitchat</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='52' font-size='52'%3E%F0%9F%92%AC%3C/text%3E%3C/svg%3E">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2309090b'/%3E%3Cpath d='M9 11h14v9H14l-5 4v-4H9z' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/css/variables.css">
     <link rel="stylesheet" href="/css/layout.css">
     <link rel="stylesheet" href="/css/components.css">
 </head>
 <body>
-    <div id="app">
-        <!-- 사이드바 네비게이션 -->
-        <nav id="sidebar">
-            <div class="sidebar-header">
-                <h1 class="app-title">chitchat</h1>
-                <span class="app-version" aria-label="애플리케이션 버전">v…</span>
-            </div>
-            <ul class="nav-list">
-                <li><button type="button" class="nav-item active" data-page="chat">💬 채팅</button></li>
-                <li><button type="button" class="nav-item" data-page="providers">🔌 공급자</button></li>
-                <li><button type="button" class="nav-item" data-page="models">⚙️ 모델 설정</button></li>
-                <li><button type="button" class="nav-item" data-page="personas">🤖 페르소나</button></li>
-                <li><button type="button" class="nav-item" data-page="user-personas">👤 사용자 역할</button></li>
-                <li><button type="button" class="nav-item" data-page="lorebooks">📖 로어북</button></li>
-                <li><button type="button" class="nav-item" data-page="worldbooks">🌍 월드북</button></li>
-                <li><button type="button" class="nav-item" data-page="chat-profiles">🎯 채팅 프로필</button></li>
-                <li><button type="button" class="nav-item" data-page="prompt-order">📝 프롬프트 순서</button></li>
-            </ul>
-            <div class="sidebar-footer">
-                <button type="button" class="nav-item" data-page="settings">⚡ 설정</button>
-            </div>
-        </nav>
+    <div id="app" class="chat-workspace-shell">
+        <main id="chat-workspace" class="chat-workspace-host" aria-label="채팅 워크스페이스"></main>
+    </div>
 
-        <!-- 메인 콘텐츠 영역 -->
-        <main id="content">
-            <div id="page-container">
-                <div class="welcome-screen">
-                    <h2>🎭 chitchat에 오신 것을 환영합니다</h2>
-                    <p>VibeSmith 동적 페르소나 시스템으로 살아있는 AI 캐릭터를 만들어보세요.</p>
-                    <p class="subtitle">왼쪽 메뉴에서 시작하세요.</p>
+    <!-- 클릭 오픈 설정 및 관리 오버레이 패널 (FD-13) -->
+    <div id="settings-panel" class="settings-panel-backdrop" style="display: none;">
+        <div class="settings-panel-dialog">
+            <header class="settings-panel-header">
+                <div class="settings-panel-title-wrap">
+                    <h2 id="settings-panel-title" class="settings-panel-title">설정 및 관리</h2>
+                    <span class="settings-panel-shortcut" aria-hidden="true">Ctrl+,</span>
                 </div>
+                <button type="button" class="btn btn-sm btn-icon" id="btn-close-settings-panel" aria-label="설정 패널 닫기" title="닫기 (Esc)">
+                    <svg class="ui-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                    <span>닫기</span>
+                </button>
+            </header>
+            <div class="settings-panel-body">
+                <nav class="settings-panel-nav" aria-label="설정 및 관리 메뉴">
+                    <div class="settings-nav-tablist" role="tablist" aria-orientation="vertical" aria-label="설정 탭">
+                        <div class="settings-nav-group" role="presentation">
+                            <div class="settings-nav-group-label" role="presentation">월드 &amp; 캐릭터</div>
+                            <ul class="settings-nav-list" role="presentation">
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="chat-profiles">채팅 프로필</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="personas">페르소나</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="user-personas">사용자 역할</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="lorebooks">로어북</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="worldbooks">월드북</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="prompt-order">프롬프트 순서</button></li>
+                            </ul>
+                        </div>
+                        <div class="settings-nav-group" role="presentation">
+                            <div class="settings-nav-group-label" role="presentation">시스템 &amp; 모델</div>
+                            <ul class="settings-nav-list" role="presentation">
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="providers">공급자</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="models">모델 설정</button></li>
+                                <li role="presentation"><button type="button" class="nav-item" role="tab" aria-selected="false" data-page="settings">일반 설정</button></li>
+                            </ul>
+                        </div>
+                    </div>
+                </nav>
+                <section id="settings-panel-content" class="settings-panel-content" role="tabpanel" aria-labelledby="settings-panel-title"></section>
             </div>
-        </main>
+        </div>
     </div>
 
     <!-- ES6 모듈 단일 진입점 -->

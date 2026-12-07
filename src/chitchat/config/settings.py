@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from chitchat.config.paths import get_app_data_dir, get_db_path
@@ -32,6 +32,7 @@ class AppSettings(BaseSettings):
     )
 
     app_data_dir: Path = Field(default_factory=get_app_data_dir)
+    port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = Field(default="INFO")
     default_timeout_seconds: int = Field(default=60, ge=5, le=300)
     cors_allow_origins: list[str] = Field(
@@ -42,6 +43,18 @@ class AppSettings(BaseSettings):
             "http://localhost",
         ]
     )
+
+    @model_validator(mode="after")
+    def sync_port_cors_origins(self) -> AppSettings:
+        """비기본 포트 실행 시 CORS/WebSocket 로컬 Origin allowlist를 실행 포트에 맞춘다."""
+        if "cors_allow_origins" not in self.model_fields_set and self.port != 8000:
+            self.cors_allow_origins = [
+                f"http://127.0.0.1:{self.port}",
+                f"http://localhost:{self.port}",
+                "http://127.0.0.1",
+                "http://localhost",
+            ]
+        return self
 
     @field_validator("cors_allow_origins")
     @classmethod

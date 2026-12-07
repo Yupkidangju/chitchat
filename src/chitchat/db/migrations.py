@@ -117,6 +117,8 @@ def run_migrations(db_path: Path) -> None:
                     stamp_target = "d72f8a4c91b3"
                     if "category" in _columns(conn, "world_entries"):
                         stamp_target = "e83b7c2d4f10"
+                        if "pre_scene_blob" in _columns(conn, "turn_results"):
+                            stamp_target = "f94c1a7b3e20"
             elif has_turn:
                 stamp_target = "a1c6a13881f4"
             elif has_dynamic:
@@ -136,6 +138,12 @@ def run_migrations(db_path: Path) -> None:
     backup_path: Path | None = None
     had_database = db_path.exists() and db_path.stat().st_size > 0
     if had_database:
+        # FD-08 / HIGH-11: WAL 모드 DB 백업 전 wal_checkpoint(TRUNCATE)로 사이드카 내용을 본 DB로 플러시
+        chk_conn = sqlite3.connect(str(db_path))
+        try:
+            chk_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            chk_conn.close()
         with tempfile.NamedTemporaryFile(
             prefix=f".{db_path.name}.migration-", suffix=".backup",
             dir=db_path.parent, delete=False,
@@ -158,6 +166,9 @@ def run_migrations(db_path: Path) -> None:
             shutil.copy2(backup_path, db_path)
         elif not had_database:
             db_path.unlink(missing_ok=True)
+        # FD-08 / HIGH-11: 실패 복원 시 잔여 -wal/-shm 사이드카 정리로 복구 오염 차단
+        Path(f"{db_path}-wal").unlink(missing_ok=True)
+        Path(f"{db_path}-shm").unlink(missing_ok=True)
         raise
     finally:
         if backup_path is not None:

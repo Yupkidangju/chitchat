@@ -102,7 +102,7 @@ MVP는 아래 10개 검증을 통과해야 완료로 본다.
 | SC-09 | 스트리밍 중 Stop 버튼으로 취소 가능 | 수동 UI + service test |
 | SC-10 | PyInstaller one-folder build 생성 | OS별 빌드 명령 실행 |
 
-> **v1.0 구현 범위 주석:** 스트리밍 채팅 비활성화 설정은 UserPreferences에 저장되지만, 실제 채팅 경로(WebSocket)에의 반영은 v2 로드맵 대상이다. 현재는 설정 UI만 제공한다.
+> **구현 범위 주석 (Phase 3 / FD-12 갱신):** v1.0 초기에는 `UserPreferences.streaming_enabled`가 설정 저장만 제공했으나, Phase 3(`§19.4.4 FD-12`)에서 `ChatCompletionRequest.stream`과 3종 Provider(`Gemini`/`OpenRouter`/`LM Studio` `stream=False`) 실행 경로에 실제 연동되었다.
 
 ### 2.3 v1.0.0 비목표
 
@@ -134,7 +134,7 @@ MVP는 아래 10개 검증을 통과해야 완료로 본다.
 - SQLAlchemy 2.0 라인을 사용하고 Alembic으로 마이그레이션을 관리한다.
 - Pydantic v2 라인을 사용해 경계 타입을 검증한다.
 - HTTPX는 sync/async API를 제공하므로 streaming Provider Adapter에 사용한다.
-- `cryptography`의 Fernet 대칭 암호화를 사용해 API Key 평문 저장을 피한다. 복호화 키는 앱 데이터 디렉토리의 `secrets/local_secret.key`에 보관하므로, 같은 OS 사용자 계정으로 홈 폴더 파일을 읽을 수 있는 공격자까지 방어하는 모델은 아니다. (Windows 등 `os.name != "posix"` 환경의 chmod 권한 제어 실패는 경고 로그를 남기고 기동을 계속하는 소프트 페일로 우회 처리하며, 급작스러운 전원 손실에 대비한 디스크 fsync 강제 플러싱 및 자체 백업/복구 경계는 명세 수준에서 보장하지 않고 공식 수용된 위험(Accepted Risk)으로 취급한다. macOS를 포함한 POSIX 환경은 soft-fail 대상에서 제외되어 하드 페일 정책을 따르며, 세부 위험 정보는 [DESIGN_DECISIONS.md](file:///home/eunho1/Projects/python/chitchat/DESIGN_DECISIONS.md) DD-30에 따른다.)
+- `cryptography`의 Fernet 대칭 암호화를 사용해 API Key 평문 저장을 피한다. 복호화 키는 앱 데이터 디렉토리의 `secrets/local_secret.key`에 보관하므로, 같은 OS 사용자 계정으로 홈 폴더 파일을 읽을 수 있는 공격자까지 방어하는 모델은 아니다. (Windows 등 `os.name != "posix"` 환경의 chmod 권한 제어 실패는 경고 로그를 남기고 기동을 계속하는 소프트 페일로 우회 처리하며, 급작스러운 전원 손실에 대비한 디스크 fsync 강제 플러싱 및 자체 백업/복구 경계는 명세 수준에서 보장하지 않고 공식 수용된 위험(Accepted Risk)으로 취급한다. macOS를 포함한 POSIX 환경은 soft-fail 대상에서 제외되어 하드 페일 정책을 따르며, 세부 위험 정보는 [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) DD-30에 따른다.)
 
 ### 3.2 동결된 의존성 정책
 
@@ -1067,6 +1067,8 @@ def match_lore_entries(lorebooks, recent_messages, current_message):
 
 ### 12.5 컨텍스트 예산 알고리즘
 
+> **[FD-05 갱신 안내]**: 아래 `(len(text) + 3) // 4` 계산은 초기 MVP 근사식이며, Phase 1(`§19.4.2 FD-05`)부터 ASCII `0.25 tok/char` + 비-ASCII(한글/CJK/이모지) `1.5 tok/char` 가중 합산(`ceil`) 및 메시지당 `4`토큰 프레이밍 오버헤드 공식과 2단계 예산 우선순위(필수·연속성 선할당 → 잔여 예산 배분)로 대체된다.
+
 `estimate_tokens()`의 문자 4개/토큰 계산은 MVP의 deterministic scheduling estimate이며 실제 Provider tokenizer의 hard guarantee가 아니다. 한국어 등에서 오차가 있을 수 있으므로 UTF-8 byte hard cap, Provider 오류의 fail-safe 처리, 실제 usage 관측을 함께 사용한다.
 
 ```python
@@ -1990,6 +1992,193 @@ WebSocket 완료 이벤트:
 - fixture는 각 POST/PUT/DELETE를 500ms 지연하고 10ms 뒤 away-navigation한다. destination nav/DOM 일치, AbortError toast/runtime error 0, request completion 1회와 durable outcome 일치를 요구한다.
 - primary GET은 §19.3.4의 abortable policy를 유지한다. durable mutation 정책을 read cancellation에 확장하지 않는다.
 - coder evidence는 독립 PASS가 아니며 다음 numbered audit만 전체 판정을 갱신한다.
+
+---
+
+## 19.4 동적 월드 리메디에이션 및 채팅 중심 UI 계약 (FD-01 ~ FD-13, Phase 0 ~ Phase 4)
+
+> 상태: **계약 동결 (Document-First Frozen Contract, 2026-12-07)**
+>
+> 근거: `docs/remediation/dynamic_world_audit_report.md`, `docs/remediation/dynamic_world_remediation_plan.md`
+>
+> 설계 결정: `DESIGN_DECISIONS.md` DD-41 ~ DD-45
+>
+> 우선순위 안내: 이 절(§19.4)의 동결 계약은 이전 절(§12.5 MVP 토큰 근사, §19.1.2/DD-31 조회 전용 제약, §19.3.3 verbatim 해소/요약 강제, 상시 10-메뉴 사이드바 UI) 중 충돌하는 조항을 명시적으로 대체한다. `dynamic_world_audit_report.md` §6의 Verified Healthy 불변조건(단일 트랜잭션 CAS, `PRAGMA foreign_keys=ON`/`WAL`, `delete_graph` 역순 삭제, ZSTD 1 MiB/4 MiB 폭탄 방어, batch `sha256` 멱등성, `PromptOrder` 필수 블록 검증, SPA primary GET `AbortController`·durable mutation·포커스 트랩·CSP·WS capability)은 전 Phase에서 100% 보존한다.
+
+### 19.4.1 Phase 0 긴급 데이터 보존·취소·스키마·UI 데드락/레이스 계약 (`FD-01`, `FD-02` cancel, `FD-03`, `FD-07` Phase 0)
+
+1. **FD-01 — 어시스턴트 응답 보존 및 스냅샷 격리 (`CRIT-01`)**
+   - `ChatService.save_assistant_message(session_id, content, prompt_snapshot=...)`에서 `prompt_snapshot.messages`를 순회할 때 지역 변수명을 `msg_content`로 격리하여 파라미터 `content`(LLM 응답 원문)를 재할당하거나 덮어쓰지 않는다.
+   - 검증 계약: 비어 있지 않은 Mock Provider 스트림 + `prompt_snapshot != None` 경로의 다중 턴 E2E에서 1턴 DB `assistant` 원문 보존 → 2턴 `PromptService` 히스토리 주입 일치 → `PostTurnAnalyzer`의 `assistant_text` 수신 일치를 모두 단언한다.
+
+2. **FD-02 (Phase 0 취소 경계) — WebSocket `producer_task` 취소 및 무변이 보장 (`CRIT-03`)**
+   - `_stream_ai_response()`의 `asyncio.CancelledError` 및 일반 `Exception` 블록은 `sender_task`뿐만 아니라 `producer_task.cancel()`을 호출하고 `await asyncio.gather(producer_task, return_exceptions=True)`로 완료를 대기한다.
+   - 텍스트 스트리밍 중 취소 시 부분 응답은 DB에 저장하지 않으며 백그라운드 후처리(`_post_turn_process`)나 `scene_states`/`dynamic_states`/`turn_results` 무단 변이가 0건이어야 한다.
+
+3. **FD-03 — `LoreEntry` 단일 진실원 스키마 및 `Worldbook` 4청크(40개) 승인 (`CRIT-04`, `CRIT-05`)**
+   - `LoreEntry` 쓰기(`LoreEntryCreateRequest`, `LoreEntryUpdateRequest`, `parse_lore_response`)와 읽기(`LoreEntryData`)는 단일 공통 상수를 공유한다:
+     - `LORE_CONTENT_MIN_LEN = 1`
+     - `LORE_CONTENT_MAX_LEN = 6000` (문자 수 상한) 및 UTF-8 `16384` bytes(16 KiB) 상한 동시 적용
+   - `activation_keys`는 쓰기·읽기 공통 정규화기에서 각 키 `strip()` 후 비어 있지 않은 키만 허용하며, `casefold()` 기준 중복 키는 입력 순서를 보존하여 자동 제거한다(단, 정규화 후 유효 키가 0개이거나 16개 초과/개별 80자 초과 시 422 거부).
+   - `PromptService.build_prompt()`는 `enabled=True`인 `LoreEntryRow`만 `LoreEntryData`로 역직렬화한다. 기존 DB에 손상된 행이 존재하더라도 행 단위 예외(`ValidationError`/`ValueError`)를 포착해 경고 로깅 후 해당 행만 건너뛰며 세션 전체를 크래시시키지 않는다.
+   - `WorldBatchSaveRequest`와 `parse_world_response()`의 엔트리 상한을 `max_length = 40`(4청크 × 10개)으로 상향하고, 청크 간 중복 제목(`title.strip().casefold()`)은 선행/병합 규칙으로 자동 중복 제거한다.
+   - 프론트엔드 `worldbooks.js` 및 `lorebooks.js`의 VibeFill 승인 모달은 최대 40개 엔트리를 렌더링하며 **개별 항목 체크박스 선택**(전체 선택/해제 포함)과 **전체 내용 펼침 미리보기**를 제공한다. 선택 항목이 0개이면 승인 버튼을 비활성화한다.
+
+4. **FD-07 (Phase 0 UI 데드락 및 레이스 해소 — `CRIT-06`, `CRIT-08`)**
+   - 편집/삭제 버튼 연결:
+     - `frontend/js/pages/providers.js`: 기존 `PUT /api/providers/{id}` 편집 로직에 연결되는 명시적 편집 버튼 노출.
+     - `frontend/js/pages/models.js`: 기존 `PUT /api/model-profiles/{id}` 편집 모달/폼 연결 버튼 노출.
+     - `frontend/js/pages/chat_profiles.js`: 기존 `PUT /api/chat-profiles/{id}` 편집 모달/폼 연결 버튼 노출.
+     - `frontend/js/pages/chat_session.js`: 세션 항목별 삭제 버튼 + 확인 모달(`dialog.js` 포커스 트랩 적용) → `DELETE /api/sessions/{id}` 연결.
+   - `UserPersona` 폼 초기화 불변조건 (`frontend/js/pages/user_personas.js`): "새로 작성" 또는 폼 리셋 시 hidden `#up-id` 값을 명시적으로 `""`로 초기화하여 신규 생성 요청(`POST`)이 기존 페르소나를 덮어쓰는(`PUT`) 사고를 원천 차단한다.
+   - 세션 전환 레이스 & WS 누수 차단 (`chat_session.js`, `chat_composer.js`):
+     - 세션 전환마다 단조 증가하는 `sessionGeneration`과 전용 `AbortController`를 발급한다.
+     - `selectSession()`, `connectWebSocket()`, `loadOlderMessages()`, `refreshDynamicState()`, `refreshSceneState()`, `showPromptSnapshot()`의 모든 `await` 경계 직후 `generation === sessionGeneration && !signal.aborted && getState('currentSessionId') === sessionId`를 검증한다.
+     - `connectWebSocket()`은 `POST /api/sessions/{id}/ws-capability` 응답 직후 generation 또는 현재 세션이 변경되었으면 `new WebSocket(...)` 생성을 즉시 중단하여 크로스-세션 DOM 오염 및 세션당 WS 상한(`limit=2`) 누수를 차단한다.
+
+### 19.4.2 Phase 1 한국어 동적 세계관 루프·컨텍스트 예산·오류 계약·실시간 채팅 (`FD-02` full, `FD-03` category, `FD-04`, `FD-05`, `FD-06`, `FD-07` UX)
+
+1. **FD-02 (Phase 1 후처리 단계 분리 & Keepalive)**
+   - WebSocket 서버 이벤트 계약:
+     - 스트리밍 청크: `{"type": "chunk", "content": "<str>"}`
+     - AI 응답 DB 커밋 직후·후처리 진입: `{"type": "analyzing", "message_id": "<assistant_msg_id>"}`
+     - 후처리 완료: `{"type": "done", "message_id": "<assistant_msg_id>", "turn_result_status": "applied"|"partial"|"no_change"|"failed", "scene_revision": <int>}`
+     - Keepalive: 서버는 `asyncio.timeout(30)` 단위로 수신 대기하며 유휴 30초마다 `{"type": "ping"}`을 송신하고 클라이언트는 `{"type": "pong"}`으로 응답한다. 무응답 누적이 `120`초를 초과하면 정상 종료 코드로 연결을 닫는다. `TimeoutError`가 치명 예외로 전파되지 않는다.
+   - 취소 경계: `analyzing` 이벤트 수신 이후(AI 응답 DB 커밋 완료) 사용자가 중지를 눌러도 완료된 AI 응답 텍스트를 화면에서 삭제·덮어쓰지 않고 후처리만 안전 중단(또는 백그라운드 완료)한다.
+   - WS 연결 끊김 상태에서 `sendMessage()` 호출 시 무음 반환을 금지하고 재연결 시도 또는 사용자 가시 복구 토스트를 표시한다.
+
+2. **FD-03 (`WorldEntry.category` 전 계층 연결 — `HIGH-11`)**
+   - `WorldEntryCreateRequest`, `WorldEntryUpdateRequest`, `WorldEntryData`, `POST /api/worldbooks/{id}/entries`, `PUT /api/world-entries/{id}`, `GET /api/worldbooks/entries/{id}` 및 `frontend/js/pages/worldbooks.js` 목록 배지·생성/편집 폼에 `category` 필드를 전면 연결한다(미지정 시 기본값 `null` 또는 `"general"` 허용, 최대 64자).
+
+3. **FD-04 — `PostTurnAnalyzer` 근거 검증 & `SceneState` 진화 재설계 (`CRIT-02`, `MED-01`, `MED-02`)**
+   - **추가 연산(`event_add`, `fact_add`, `hook_add`, `location_set`, `time_set`)**: 의미적 `evidence` 첨부와 프롬프트 인젝션 패턴 차단은 유지하되, 현재 턴 대사의 verbatim 연속 부분문자열 강제를 완화하여 **핵심 어근/키워드 앵커 1개 이상 일치 또는 구조화 출력 검증**으로 전환한다.
+   - **해소/제거 연산(`event_resolve`, `fact_remove`, `hook_resolve`)**: 새 대사 verbatim 요구를 **완전 제거**한다. 대신 `target`이 현재 `SceneState`에 실재하는지(공백/대소문자 정규화 매칭 포함)와 비어 있지 않은 짧은 해소 근거(`evidence`) 존재 여부만 검증한다.
+   - **`summary_set`**: 현재 턴 verbatim 강제를 제거하고 `1`~`300`자(UTF-8 기준 정상 범위) 한국어/영어 합성 요약을 허용한다.
+   - **자동 승격 모순 제거**: `scene_patch: null`일 때 `established_facts`/`unresolved_hooks`를 `evidence=[]` 패치로 자동 승격해 `ValueError`를 유발하는 로직을 제거한다.
+   - **`scene_flags`**: 영어 11단어 화이트리스트(`_FLAG_TOKEN_ALIASES`)를 제거하고 `FLAG_KEY_PATTERN`과 값 타입(`bool | str | int`) 검증만 적용한다.
+   - **`_NON_COMMITMENT_PATTERN` 한국어 오탐 제거**:
+     - 부정 부사 `"안"`은 `(?:^|\s)안\s+(?=\S)`로 한정한다(`"안으로 들어간다"`, `"안녕하세요"` 통과).
+     - `"아니"`는 단독 부정 어절 `(?:^|\s)아니(?:야|다|오|에요|예요|라고)?(?:\s|$)`로 한정한다(`"피아니스트"` 통과).
+     - 조건 어미 `"면"`은 `(?:으)?면\s+`로 한정한다(`"정면"` 통과).
+   - **부분 실패 격리 (`analysis_status = "partial"`)**: `scene_patch` 검증이 실패하더라도 `scene_patch`만 스킵하고 유효한 `character_updates`(관계·감정·기억)는 정상 커밋하며 `TurnResult.analysis_status = "partial"`로 기록한다. `scene_patch`·`character_updates` 모두 무효/실패 시 `failed`이며 모든 상태 불변을 유지한다.
+   - **`SceneState` 시간순 보존 및 FIFO 퇴거(Eviction)**: `apply_patch()`에서 알파벳 `sorted()`를 제거해 삽입 시간순을 유지한다. `active_events`·`active_facts`·`unresolved_hooks`가 `32`개, `scene_flags`가 `64`개에 도달한 상태에서 신규 항목이 추가되면 가장 오래된 항목부터 FIFO 퇴거하여 상한 동결을 방지한다.
+   - **분석 프롬프트/파서 견고화**: JSON 예시의 `//` 주석 제거, 유효 `evidence` JSON 예시 명시, 닫히지 않은 ```` ```json ```` 코드 펜스 안전 복구 파싱, `ModelCapability.supports_json_mode == True` 시 구조화 JSON 모드 요청 활성화.
+
+4. **FD-05 — `PromptAssembler` 2단계 예산·한국어 토큰 추정·역할 교대·중복/모순 제거 (`CRIT-07`, `HIGH-01`, `HIGH-02`, `HIGH-04`~`06`, `MED-04`, `MED-05`)**
+   - **한국어 친화 토큰 추정 공식 (`prompt_blocks.py`)**:
+     ```python
+     ASCII_TOKENS_PER_CHAR = 0.25
+     NON_ASCII_TOKENS_PER_CHAR = 1.5
+     MESSAGE_FRAMING_OVERHEAD_TOKENS = 4
+
+     def estimate_tokens(text: str) -> int:
+         if not text:
+             return 1
+         ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+         non_ascii_chars = len(text) - ascii_chars
+         return max(1, math.ceil(ascii_chars * ASCII_TOKENS_PER_CHAR + non_ascii_chars * NON_ASCII_TOKENS_PER_CHAR))
+     ```
+     메시지 단위 예산 계산 시 각 메시지마다 `MESSAGE_FRAMING_OVERHEAD_TOKENS = 4`를 가산한다.
+   - **컨텍스트 초과 자동 복구**: Provider가 컨텍스트 길이 초과 오류(HTTP 400 / context-length exceeded)를 반환하면 히스토리와 로어북 예산을 50% 축소하여 **정확히 1회** 자동 재시도한다.
+   - **2단계 예산 배분 우선순위 (§19.2.3 준수)**:
+     1. **1단계 (필수·연속성 선할당)**: `system_base` + `current_input` → `scene_state` → `dynamic_state`(캐릭터별 독립 블록으로 분리; `ai_persona` 블록 활성 여부와 무관하게 우선 배분하여 무음 탈락 차단).
+     2. **2단계 (잔여 예산 배분)**: `ai_persona`(캐릭터별 블록) → `user_persona` → `worldbook`(전역 `priority` 내림차순 정렬, 상한 `WORLD_ENTRY_MAX_INSERT_TOKENS = 5000`) → `lorebook`(`break`→`continue` 수정, 최근 8개 메시지 + `current_input` + `SceneState` 텍스트 포함 스캔, `[-8:]` 정규화, 최대 12건·`LOREBOOK_MAX_INSERT_TOKENS = 3000`) → `chat_history`(최신 우선 연속 suffix).
+   - **`PromptOrder` 상대 배치 & 역할 교대 정규화 (`R2-H05` 보강)**:
+     - `chat_history` 뒤에 배치된 `lorebook`/`user_persona`/`worldbook` 블록은 3사 Provider 호환성(OpenRouter Claude/Mistral/Gemma/Llama-3 400 오류 및 Gemini `system_instruction` 끌어올림으로 인한 `[user, user]` 유발)을 보호하기 위해 대화 중간 `role="system"` 슬롯을 생성하지 않고, `current_input` 사용자 메시지의 구조화 프리픽스(`[장면 참고 맥락]\n...\n\n[현재 입력]\n...`)로 결합한다. 이를 통해 모든 Provider에서 단일 선두 `system` + 엄격한 `user`/`assistant` 교대를 보장하고 스냅샷과 실제 전송 페이로드 순서를 일치시킨다.
+     - 연속 동일 역할(`user, user`)은 줄바꿈 구분자로 병합하고, 히스토리 절단 후 첫 히스토리 메시지가 `assistant`이면(단일 메시지 포함) 선행 `assistant`를 제거하여 엄격한 역할 교대를 보장한다.
+   - **메타데이터·모순·미리보기 정비**:
+     - `SceneState.present_character_ids`는 캐릭터 `name` 목록으로 매핑(`- 등장 캐릭터: 리아, 카이`)하며, 신규 세션 생성 시 활성 AI 페르소나 ID 목록으로 초기화하고, 모든 필드가 비어 있으면 빈 `[현재 장면 상태(SceneState)]` 헤더를 출력하지 않는다.
+     - `AIPersona` 프롬프트 조립 시 정적 `relationships` 내 초기 `relationship_state`를 제외해 라이브 `DynamicCharacterState`와의 모순을 제거하고, 4개 중복 섹션(`response_rules`, `habits.speech`, `core_wants`, `core_fears`)을 단일화한다.
+     - `UserPersona.name`, `WorldEntry.title`/`category`, `LoreEntry.title`을 프롬프트 본문에 명시적으로 포함한다.
+     - 빈 `system_base`와 시스템 블록 부재 시 `ChatCompletionMessage(min_length=1)` 크래시를 방어하며, `build_prompt_preview()` 기본값(`max_output_tokens=2048`, 최근 히스토리 `63`건)을 실실행 경로와 일치시킨다.
+
+5. **FD-06 — 오류 계약 및 HTTP 상태 코드 정규화 (`HIGH-10`)**
+   - `app.py` 글로벌 예외 핸들러 매핑(스택 트레이스·SQL 원문·비밀정보 미노출):
+     - `ValueError` → HTTP `422` (`{"error": {"code": "VALIDATION_ERROR", "message": "..."}}`)
+     - `LookupError` / `KeyError` → HTTP `404` (`{"error": {"code": "NOT_FOUND", "message": "..."}}`)
+     - `sqlalchemy.exc.IntegrityError` → HTTP `409` (`{"error": {"code": "CONFLICT", "message": "..."}}`)
+   - `validation_error_handler`는 각 오류 항목의 `field` 경로(예: `"body.entries.0.content"`)와 안전한 한국어 사유 메시지를 구조화 반환(`details: [{field, message}]`)한다.
+
+6. **FD-07 (Phase 1 실시간 채팅 UX — `HIGH-12`)**
+   - `getState('isStreaming') === true` 동안 Enter 전송을 차단하여 입력 사일런트 유실을 방지한다.
+   - 턴 완료(`done`) 시 사용자가 보고 있는 우측 정보 패널 탭을 강제로 전환하지 않는다.
+   - `GET /api/sessions/{id}` 응답의 메시지 항목에 `turn_result_status`를 포함하여 새로고침 후에도 턴 분석 상태 배지를 유지한다.
+   - 우측 상태/장면/턴 결과 뷰에 `active_defense_strategy`, `events`, `topic_comfort`, `memories[].emotional_impact`/`turn_number`, `established_facts`, `unresolved_hooks`, `evidence`, 캐릭터 이름 매핑을 모두 DOM-safe(`textContent`)로 렌더링한다.
+
+### 19.4.3 Phase 2 실DB 무결성·세션-프로필 정합·턴 스냅샷 되감기/재생성/수동 개입 (`FD-08`, `FD-09`, `FD-10`)
+
+1. **FD-08 — Alembic 실DB `ON DELETE CASCADE` 및 WAL 안전 마이그레이션 (`HIGH-09`, `HIGH-11`)**
+   - 신규 Alembic 마이그레이션에서 `batch_alter_table`을 사용해 실제 SQLite DDL에 다음 FK `ON DELETE CASCADE`를 반영한다:
+     - `chat_messages.session_id → chat_sessions.id ON DELETE CASCADE`
+     - `turn_results.user_message_id → chat_messages.id ON DELETE CASCADE`
+     - `turn_results.assistant_message_id → chat_messages.id ON DELETE CASCADE`
+   - 누락 FK 인덱스 추가: `lore_entries(lorebook_id)`, `world_entries(worldbook_id)`, `chat_sessions(chat_profile_id)`.
+   - `migrations.py`는 마이그레이션 백업 직전 `PRAGMA wal_checkpoint(TRUNCATE)`를 실행하고, 실패 복원 시 잔여 `-wal`/`-shm` 사이드카 파일을 안전 삭제한다. 번들 `chitchat.sqlite3`는 최신 `head` 리비전과 동기화한다.
+   - Gate 검증은 ORM `create_all()`이 아닌 실제 `alembic upgrade head`를 신규 DB 및 `a1c6a13881f4` 레거시 DB에 적용해 `sqlite_master` DDL 내 `ON DELETE CASCADE` 존재와 `PRAGMA foreign_key_check` 0행을 확인한다.
+
+2. **FD-09 — 세션-프로필 정합성·기동 복구·CRUD 보완 (`HIGH-08`, `MED-03`, `MED-05`)**
+   - `delete_ai_persona()`는 `dynamic_states`에 참조가 존재할 때도 HTTP `409 Conflict`로 차단한다.
+   - `enabled=False`인 `AIPersona`는 동적 상태 프롬프트 주입 및 `PostTurnAnalyzer` 대상에서 제외한다.
+   - 세션 중도 추가된 AI 페르소나는 `source_persona_json`의 초기 `relationship_state`를 투영하여 `DynamicStateRow`를 초기화한다.
+   - 앱 `lifespan` 기동 시 DB에 `status="streaming"`으로 고착된 세션을 `status="stopped"`로 일괄 복구한다.
+   - `_session_tasks` 등록은 `_session_locks[session_id]` 획득 내부로 이동하고, `delete_session()`의 락 해제/제거 경합을 차단한다.
+   - `PUT /api/lorebooks/{id}`, `PUT /api/worldbooks/{id}` 엔드포인트를 추가한다.
+   - `save_model_profile()`, `save_chat_profile()`, `TurnResultRepository.upsert()` 수정 경로에서 기존 `created_at`을 보존한다.
+   - `ChatProfile`의 `lorebook_ids`/`worldbook_ids` 중복 ID를 차단하고 최대 개수를 각 `10`개로 통일한다.
+   - `UserPersona.enabled`를 REST API 요청/응답 스키마에 노출한다.
+   - `ModelCache` 갱신은 비파괴 업서트 정책을 적용하고, `state_codec`의 4 MiB 경계 검사(`> 4 * 1024 * 1024`)를 인코드/디코드 양쪽에서 일치시킨다.
+
+3. **FD-10 — 턴 스냅샷 기반 되감기·재생성·후처리 재시도·수동 상태 개입 (`HIGH-07`)**
+   - **스냅샷 영속화**: `turn_results` 확장 컬럼 또는 전용 `turn_state_snapshots` 테이블에 각 턴 후처리 적용 직전 상태(`pre_scene_blob`, `pre_dynamic_blobs_json`, ZSTD 압축·1 MiB/4 MiB 폭탄 방어 동일 적용)를 보관한다.
+   - **플레이어 제어 REST API 계약** (모든 FD-10 변경 API는 `_session_locks` 대기 전에 세션 락 점유 여부 또는 `session.status == "streaming"`을 선검사하여 스트리밍 중 요청 시 대기 없이 즉시 `409 Conflict`를 반환한다 — `R2-M04`):
+
+| Method & Path | Request Contract | Behavior & Response |
+|---|---|---|
+| `POST /api/sessions/{id}/rewind` | `{"message_id": "<str>", "include_target": true}` | 지정 `message_id` 이후(`include_target=true` 시 대상 포함; 대상이 `assistant` 메시지이면 쌍을 이룬 `user` 메시지도 함께 제거해 고아 `user` 방지 — `R2-M04`) `chat_messages`·`turn_results`를 원자적 삭제하고 직전 턴 스냅샷으로 `scene_states`·`dynamic_states` 복원. `memories`는 캐릭터 `turn_count`가 아닌 롤백 기준 **세션 어시스턴트 턴 번호(`restored_turn_number`)** 초과분(`turn_number > restored_turn_number`)만 삭제하고 스냅샷 이후 사후 추가된 `DynamicStateRow`/`MemoryRow`를 함께 정리한다(`R2-H02`). |
+| `POST /api/sessions/{id}/messages/{msg_id}/regenerate` | `{}` (optional `override_content`) | 마지막 어시스턴트 턴의 상태·결과·어시스턴트+쌍 사용자 메시지를 직전 스냅샷으로 원자적 롤백하고 재스트리밍할 `user_content`를 반환(UI는 마지막 어시스턴트 버블에만 노출 + 중복 클릭 가드 + WS 전송 실패 시 `#chat-input` 복원 — `R2-H08`). |
+| `POST /api/sessions/{id}/messages/{msg_id}/retry-analysis` | `{}` | **최신 어시스턴트 턴**의 `failed`/`partial` 턴만 재분석 허용(과거 턴은 되감기 안내 HTTP `422` 거부). `partial` 턴 재분석 전 `pre_dynamic_blobs_json`(+ `memories`) 기준 상태를 선복원하여 상태 이중 누적을 방지한다(`R2-H03`). |
+| `PUT /api/sessions/{id}/scene-state` | `SceneStateUpdateRequest` (`location`, `time_label`, `situation_summary`, `rolling_digest`, `active_events`, `active_facts`, `unresolved_hooks`, `scene_flags`, `present_character_ids`, `expected_revision`) | SQL 조건부 낙관적 CAS(`expected_revision`) 및 `present_character_ids`의 실존·세션/프로필 소속 검증 후 `SceneState` 수동 갱신(`revision + 1`, `rolling_digest` 포함 — `R2-M05`). 충돌 시 `409`. |
+| `PUT /api/sessions/{id}/dynamic-state/{character_id}` | `DynamicStateUpdateRequest` (`relationship_state` 8축 `0..100`, `current_emotional_state`, `active_defense_strategy`, `topic_comfort` 최대 `32`키, `expected_version`) | SQL 조건부 낙관적 CAS(`expected_version`) 및 `topic_comfort` 32개 상한 검증 후 캐릭터 `DynamicState` 수동 갱신(`version + 1`, `R2-M05`). |
+| `POST /api/sessions/{id}/state/reset` | `{"scope": "scene"\|"dynamic"\|"all"}` | 지정 범위의 상태를 초기 상태로 안전 초기화. `scope`가 `"dynamic"` 또는 `"all"`이면 단일 DB 트랜잭션 내에서 해당 세션의 **모든 `DynamicStateRow`에 연결된 `MemoryRow`를 일괄 삭제**하고 비활성·과거 프로필 캐릭터 상태도 일관 정리하여 유령 기억 부활을 차단한다(`R2-H01`). |
+| `PATCH /api/sessions/{id}/profile` | `{"chat_profile_id": "<str>"}` | 세션의 `chat_profile_id`를 전환하고 신규 포함된 활성 AI 페르소나의 `DynamicState`를 `source_persona_json` 초기 관계로 투영 생성하며 `SceneState.present_character_ids`를 정합 동기화(`R2-M05`). |
+
+### 19.4.4 Phase 3 VibeSmith 심리 루프·연관 기억 검색·장기 연속성·어댑터 마감 (`FD-11`, `FD-12`)
+
+1. **FD-11 — VibeSmith 심리 루프·연관 기억 검색·장기 세션 연속성 (`HIGH-02`, `HIGH-03`, `MED-02`)**
+   - `PostTurnAnalyzer` 입력에 활성 전체 캐릭터의 `id ↔ name` 매핑과 캐릭터별 압축 심리 정책(`core_dynamic`, `social_model.trust_builders/breakers/fears`, `emotional_dynamics`, `memory_policy`)을 Bounded 예산 내에서 주입한다.
+   - `topic_comfort` 델타(`-20..+20`, 값 클램핑 `0..100`)와 `active_defense_strategy` 갱신 경로를 `PostTurnAnalyzer` 출력 스키마와 `DynamicStateEngine.apply_analysis()`에 연결한다.
+   - `memories` 테이블을 쓰기 전용 그림자 테이블에서 **연관 기억 검색 저장소**로 승격한다:
+     - 매 턴 전체 삭제·재삽입을 폐지하고 `mem.id` 기반 upsert로 전환한다.
+     - 32개 라이브 슬라이딩 윈도우를 초과한 기억도 `memories` 테이블에 아카이브로 영속 보존한다.
+     - `PromptService`는 현재 사용자 입력 + `SceneState` 텍스트의 키워드 일치도, `emotional_impact` 절대값, 최신성(`turn_number`) 가중 점수로 캐릭터당 상위 `5`~`8`개의 연관 기억을 검색해 `dynamic_state` 블록에 주입한다(외부 임베딩/벡터 DB 미사용).
+   - **장기 세션 연속성 및 수치 안정화**:
+     - `64`메시지를 초과하는 장기 세션은 `SceneState.rolling_digest`(최대 `1,200`자)에 누적 롤링 요약을 유지해 컨텍스트 절벽을 완화한다.
+     - 관계 수치 `80` 이상 구간에서는 양(+)의 증가폭을 `50%` 감쇠(`max(1, delta // 2)`)하여 10~15턴 내 100 포화를 방지한다.
+     - 감정 강도는 변화 없는 턴마다 캐릭터 `emotional_dynamics.default_baseline` 방향으로 완만히 회귀한다.
+     - `turn_number` 오프바이원 및 중복 기억 생성·100자 침묵 절단을 수정한다.
+     - 직전 성공/부분 성공 `TurnResult`의 `player_commitments`와 `npc_actions`를 차기 턴 연속성 블록으로 주입한다.
+
+2. **FD-12 — 어댑터·도구·레거시 마감 (`MED-01`, `MED-06`, `LOW`)**
+   - `frontend/js/pages/personas.js`: JSON 토글 양방향 동기화, `JSON.parse("null")` null 가드, 수동 AI 페르소나 생성 폼 제공.
+   - `frontend/js/pages/prompt_order.js`: 블록 활성/비활성 토글, 필수 블록(`system_base`, `current_input`) 잠금 표시, 기본값 초기화 버튼, `BLOCK_COLORS` 키 오타 수정(`lorebook_match` → `lorebook`).
+   - `capability_mapper.py`: 리스트 필드 `null` 안전화(`or []`) 및 Gemini `supports_json_mode` 추출.
+   - OpenRouter/LM Studio 스트림 파서가 마지막 usage-only 청크를 드롭하지 않고 수집하며, `gemini_provider.py`는 `chunk.text or ""` 가드를 적용한다.
+   - 스트리밍 요청 시 `capabilities.supported_parameters`와 `max_output_tokens` 상한을 실제 페이로드 조립에 적용한다.
+   - Dead 설정 정리: `streaming_enabled` 실제 동작 연결 또는 미지원 혼동 제거, `default_provider_id`를 신규 모델/VibeFill 기본 선택에 연동, `ui_locale` 정리, `persona_cards` 레거시 deprecation 명시.
+
+### 19.4.5 Phase 4 채팅 중심 3-존 워크스페이스·클릭 오픈 설정 패널·미니멀리즘 B&W 테마 (`FD-13`)
+
+- 상세 와이어프레임·토큰표·접근성·반응형 규격은 `designs.md §21`이 단일 진실원이며, 핵심 계약은 다음과 같다:
+  1. **채팅 중심(Chat-First) 3-존 워크스페이스**: 상시 10-메뉴 좌측 `#sidebar`를 폐지하고 앱 진입 시 `100vh` 전체가 채팅 워크스페이스(좌측 슬림 세션 레일 `240px` + 중앙 채팅 스테이지 `1fr`/`max-width: 760px` + 우측 동적 월드 정보 패널 `320px`)로 동작한다.
+  2. **클릭 오픈 설정/관리 패널 (`#settings-panel`)**: 좌측 세션 레일 하단 또는 채팅 헤더의 `설정` 버튼(또는 `Ctrl+,`)으로 `role="dialog" aria-modal="true"` 오버레이 패널을 연다(`Esc`·닫기 버튼·`dialog.js` 포커스 트랩/복원). 기존 9개 관리 페이지(`chat-profiles`, `personas`, `user-personas`, `lorebooks`, `worldbooks`, `prompt-order`, `providers`, `models`, `settings`)의 `data-page` 식별자와 primary GET `AbortController` / durable mutation 불변조건을 모두 유지한다.
+  3. **세션·WebSocket 무중단 불변조건**: `#settings-panel`을 열고 탭을 이동하거나 닫더라도 배경의 활성 `currentSessionId`, WebSocket 연결, 메시지 타임라인 스크롤 위치가 끊기거나 초기화되지 않는다.
+  4. **Monochrome Editorial B&W 이중 테마**: 라이트(`data-theme="light"`, 기본값)와 다크(`data-theme="dark"`) 무채색 팔레트, 누락 CSS 변수 6종(`--accent`, `--danger`, `--success`, `--bg-sidebar`, `--surface-elevated`, `--font-mono`) + `--font-size-base`(`13px`/`15px`/`17px`)의 `body` 실제 연결, UI 크롬 이모지 전면 제거(1.5px stroke 단색 인라인 SVG + 텍스트 라벨).
+
+### 19.4.6 Phase 0~4 및 Round 2 Polish Pass 검증 게이트·증거 규칙
+
+- 공통 품질 게이트(매 Phase/Batch): `.venv/bin/pytest -q`, `.venv/bin/ruff check .`, `.venv/bin/mypy src/chitchat`, sealed 문서(`docs/multi_audit/1`~`8`, `docs/remediation/turn2`~`turn8`, `docs/remediation/dynamic_world_audit_report.md`, `docs/remediation/dynamic_world_round2_audit_report.md`) 무변경 확인.
+- Phase별 및 Round 2 Polish Pass 기능 게이트의 실제 실행 명령과 관측 결과는 `docs/remediation/dynamic_world_remediation_evidence.md`에 기록한다. 실행하지 않은 검증은 `Pending`으로 유지하고 통과를 주장하지 않는다.
+- **Provenance 규칙**: 구현 스웜 내부의 `@verifier` 검증은 **코더 검증(Coder Verification)**으로만 표기하며, 최종 Release PASS 판정은 별도 읽기 전용 독립 재감사 보고서(예: Round 2 감사 `docs/remediation/dynamic_world_round2_audit_report.md` 및 후속 독립 재감사)가 부여한다.
 
 ---
 

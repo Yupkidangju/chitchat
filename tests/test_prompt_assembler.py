@@ -29,8 +29,8 @@ class TestEstimateTokens:
         assert estimate_tokens("a" * 100) == 25
 
     def test_korean(self) -> None:
-        # 한국어 40자 → (40+3)//4 = 10
-        assert estimate_tokens("가" * 40) == 10
+        # FD-05: 한국어 40자 → ceil(40 * 1.5) = 60
+        assert estimate_tokens("가" * 40) == 60
 
 
 class TestBlockAssembly:

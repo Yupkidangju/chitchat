@@ -174,7 +174,7 @@ class LMStudioProvider:
                 {"role": m.role, "content": m.content}
                 for m in request.messages
             ],
-            "stream": True,
+            "stream": request.stream,
         }
 
         # 생성 설정 추가
@@ -191,11 +191,36 @@ class LMStudioProvider:
             body["frequency_penalty"] = settings.frequency_penalty
         if settings.stop:
             body["stop"] = settings.stop
+        if request.json_mode:
+            body["response_format"] = {"type": "json_object"}
 
         try:
             async with httpx.AsyncClient(
                 timeout=profile.timeout_seconds, follow_redirects=False,
             ) as client:
+                if not request.stream:
+                    resp = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers={"Content-Type": "application/json"},
+                        json=body,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    choices = data.get("choices") or []
+                    content = ""
+                    finish_reason = None
+                    if choices:
+                        msg = choices[0].get("message") or {}
+                        content = msg.get("content") or ""
+                        finish_reason = choices[0].get("finish_reason")
+                    yield ChatStreamChunk(
+                        delta=content,
+                        finish_reason=finish_reason,
+                        usage=data.get("usage"),
+                        raw=data,
+                    )
+                    return
+
                 async with client.stream(
                     "POST",
                     f"{base_url}/chat/completions",
@@ -215,15 +240,23 @@ class LMStudioProvider:
                         except json.JSONDecodeError:
                             continue
 
-                        choices = data.get("choices", [])
+                        choices = data.get("choices") or []
+                        usage = data.get("usage")
+                        # FD-12: choices가 빈 마지막 usage-only SSE 청크도 손실 없이 전달
                         if not choices:
+                            if usage:
+                                yield ChatStreamChunk(
+                                    delta="",
+                                    finish_reason=None,
+                                    usage=usage,
+                                    raw=data,
+                                )
                             continue
 
                         choice = choices[0]
-                        delta = choice.get("delta", {})
+                        delta = choice.get("delta") or {}
                         content = delta.get("content", "")
                         finish_reason = choice.get("finish_reason")
-                        usage = data.get("usage")
 
                         yield ChatStreamChunk(
                             delta=content or "",
@@ -232,6 +265,15 @@ class LMStudioProvider:
                             raw=data,
                         )
 
+        except httpx.HTTPStatusError as e:
+            # R2-H06: HTTP 상태코드와 안전하게 요약된 에러 메시지를 담은 ProviderApiError 전파
+            summary = await _summarize_http_error(e.response)
+            raise ProviderApiError(
+                f"LM Studio 요청 실패: HTTP {e.response.status_code}"
+                + (f" ({summary})" if summary else ""),
+                provider_kind="lm_studio",
+                status_code=e.response.status_code,
+            ) from e
         except httpx.ConnectError as e:
             raise ProviderStreamError(
                 f"LM Studio 서버에 연결할 수 없습니다: {base_url}",
@@ -242,3 +284,35 @@ class LMStudioProvider:
                 f"LM Studio 스트리밍 실패: {e}",
                 provider_kind="lm_studio",
             ) from e
+
+
+async def _summarize_http_error(response: httpx.Response) -> str:
+    """HTTP 오류 응답 본문에서 안전한 에러 코드/메시지 요약(<=240자)을 추출한다."""
+    raw_text = ""
+    try:
+        raw_bytes = await response.aread()
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        try:
+            raw_text = response.text or ""
+        except Exception:
+            raw_text = ""
+    raw_text = raw_text.strip()
+    if not raw_text:
+        return ""
+    try:
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                parts = [str(err_obj.get(k)) for k in ("code", "message") if err_obj.get(k)]
+                if parts:
+                    return " ".join(parts).strip()[:240]
+            elif isinstance(err_obj, str) and err_obj.strip():
+                return err_obj.strip()[:240]
+            msg = parsed.get("message")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()[:240]
+    except Exception:
+        pass
+    return " ".join(raw_text.split())[:240]

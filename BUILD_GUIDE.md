@@ -445,3 +445,46 @@ fresh app data 디렉토리로 패키지 실행 후 `scene_states`, `turn_result
 - diff 검증: `git diff --check -- spec.md implementation_summary.md audit_roadmap.md DESIGN_DECISIONS.md BUILD_GUIDE.md` PASS.
 - 작업 범위: 이번 remediation은 위 5개 문서만 편집했다. 작업 시작 전부터 존재한 dirty product source/test 변경은 보존했으며 이번 작업에서 수정·정리·되돌리지 않았다.
 - 다음 gate: `audit_report_11.md`를 생성하는 별도 read-only numbered re-audit에서 FIN-F019/XPF-F003과 전체 HOLD 해제 여부를 판정한다.
+
+---
+
+## 13. 메뉴형 실행 및 빌드 스크립트 (Linux / Windows)
+
+처음 실행하거나 반복적으로 개발·빌드·검증을 수행할 때 명령을 매번 입력하지 않도록 프로젝트 루트에 OS별 메뉴형 런처 스크립트를 제공한다.
+
+### 13.1 파일 및 대상 OS
+
+| 파일 | 대상 OS | 실행 방식 | 줄바꿈/인코딩 |
+|---|---|---|---|
+| `chitchat.sh` | Linux (bash) | `./chitchat.sh` (메뉴) / `./chitchat.sh <명령>` | LF, UTF-8 |
+| `chitchat.bat` | Windows (`cmd.exe`) | 더블 클릭 또는 `chitchat.bat` / `chitchat.bat <명령>` | CRLF, UTF-8 (`chcp 65001`) |
+
+### 13.2 메뉴 구성 및 동작 계약
+
+두 스크립트는 동일한 0~8번 번호 메뉴와 선택적 CLI 서브커맨드를 제공한다.
+
+| 번호 | CLI 서브커맨드 | 동작 | 비고 |
+|---|---|---|---|
+| `1` | `run` | 소스 모드 앱 실행 (`python -m chitchat.main`) | `.venv` 및 `chitchat` 미설치 시 자동 설치 확인 후 실행 |
+| `2` | `run-bin` | 빌드된 실행 파일 실행 (`output/chitchat/chitchat` / `.exe`) | 미빌드 시 빌드 실행 여부 확인 |
+| `3` | `build` | 전체 빌드 (`scripts/build.py`) | Ruff + Pytest + PyInstaller + 산출물 검증 |
+| `4` | `build-fast` | 빠른 빌드 (`scripts/build.py --skip-tests`) | 검증 생략 후 PyInstaller 빌드 |
+| `5` | `build-zip` | 클린 릴리스 빌드 + ZIP 패키징 (`scripts/build.py --clean --zip`) | 캐시 초기화 후 `output/*.zip` 생성 |
+| `6` | `setup` | `.venv` 생성 및 의존성 설치 | Linux: `requirements.lock` + `--no-deps -e .` / Windows: `pip install -e ".[dev]"` |
+| `7` | `check` | 코드 품질 검증 | `ruff check src tests` → `mypy src/chitchat` → `pytest tests -q` |
+| `8` | `clean` | 빌드 산출물 정리 | 사용자 확인(`[y/N]`) 후 프로젝트 루트 `build/`, `output/` 삭제 |
+| `0` | — | 스크립트 종료 | — |
+
+### 13.3 주요 설계 결정 및 OS별 제약
+
+1. **venv Python 직접 호출**: `scripts/build.py`를 `.venv` 내부의 Python 실행 파일로 직접 호출하여, Windows에서 `os.execv()` 재실행 시 배치 콘솔이 조기 분리되는 문제를 방지한다.
+2. **OS별 의존성 설치 분기**: `requirements.lock`은 Linux 환경 기준으로 생성되어 `uvloop` 등 POSIX 전용 패키지를 포함하므로, Linux `setup`은 `pip install --require-hashes -r requirements.lock` + `pip install --no-deps -e .`를 사용하고 Windows `setup`은 `pyproject.toml` 기반 `pip install -e ".[dev]"`를 사용한다.
+3. **안전한 종료 및 정리**: 포그라운드 서버(`1`, `2`) 실행 중 `Ctrl+C` 종료 시 메뉴 루프로 복귀(Linux)하거나 안전하게 제어권을 돌려준다. `clean`(`8`)은 확인 프롬프트 없이는 실행하지 않는다(CLI `clean` 시에도 확인 또는 명시적 확인).
+4. **포트 충돌 자동 대응 및 Origin 동기화**:
+   - `AppSettings.port`(기본 `8000`, `CHITCHAT_PORT` 또는 `main.py --port`로 오버라이드)가 `8000`이 아닐 때 `cors_allow_origins`가 명시적으로 재정의되지 않았으면 `http://127.0.0.1:{port}` 및 `http://localhost:{port}`를 로컬 허용 Origin으로 자동 동기화하여 REST CORS 및 WebSocket Origin 검증이 일치하도록 유지한다.
+   - `chitchat.sh`/`chitchat.bat`의 실행 메뉴(`1`, `2`)는 시작 전 포트 점유 여부를 확인하여 충돌 시 빈 포트(예: `8001`) 선택·직접 입력 또는 취소를 안내한다. `chitchat.main` 직접 실행 시에도 기본 포트 `8000`이 사용 중이면 빈 포트(`8001..8099`)로 자동 폴백한다.
+
+### 13.4 검증 기준
+
+- `chitchat.sh`: `bash -n chitchat.sh` 구문 검사 통과, 실행 권한(`+x`) 부여, 메뉴 및 `check`/`help` 서브커맨드 동작 확인.
+- `chitchat.bat`: CRLF 줄바꿈(`file chitchat.bat`) 확인, 메뉴 라벨/분기/에러레벨 및 UTF-8(`chcp 65001`) 구문 정합성 정적 검증. (Linux 환경에서 작성되므로 실제 Windows `cmd.exe` 런타임 실행은 미검증 상태로 기록한다.)

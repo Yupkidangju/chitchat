@@ -55,6 +55,18 @@ def map_gemini_model(raw: dict[str, Any]) -> ModelCapability:
 
     display_name = raw.get("display_name", model_id)
 
+    # FD-12: null 안전 정규화 및 최신 Gemini(1.5/2.x/3.x) generateContent 모델 JSON 모드 지원 감지
+    mime_types = raw.get("supported_response_mime_types") or []
+    gen_methods = raw.get("supported_generation_methods") or []
+    supports_json_mode = (
+        raw.get("supports_json_mode") is True
+        or "application/json" in mime_types
+        or (
+            "generateContent" in gen_methods
+            and model_id.startswith(("gemini-1.5", "gemini-2.", "gemini-3."))
+        )
+    )
+
     return ModelCapability(
         provider_kind="gemini",
         model_id=model_id,
@@ -64,10 +76,7 @@ def map_gemini_model(raw: dict[str, Any]) -> ModelCapability:
         supported_parameters=_GEMINI_DEFAULT_PARAMS.copy(),
         supports_streaming=True,
         supports_system_prompt=True,
-        supports_json_mode=(
-            raw.get("supports_json_mode") is True
-            or "application/json" in raw.get("supported_response_mime_types", [])
-        ),
+        supports_json_mode=supports_json_mode,
         raw=raw,
     )
 
@@ -104,15 +113,15 @@ def map_openrouter_model(raw: dict[str, Any]) -> ModelCapability:
     model_id = raw.get("id", "")
     display_name = raw.get("name", model_id)
 
-    # supported_parameters에서 ParameterName 집합 추출
-    raw_params = raw.get("supported_parameters", [])
+    # supported_parameters에서 ParameterName 집합 추출 (FD-12: null 안전 처리)
+    raw_params = raw.get("supported_parameters") or []
     supported: set[ParameterName] = set()
     for p in raw_params:
         if p in _OPENROUTER_PARAM_MAP:
             supported.add(_OPENROUTER_PARAM_MAP[p])
 
     # top_provider에서 max_completion_tokens 추출
-    top_provider = raw.get("top_provider", {}) or {}
+    top_provider = raw.get("top_provider") or {}
     max_output = top_provider.get("max_completion_tokens")
 
     return ModelCapability(

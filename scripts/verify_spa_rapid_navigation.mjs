@@ -1,10 +1,13 @@
+// scripts/verify_spa_rapid_navigation.mjs
+// Phase 4 (FD-13): #settings-panel 9개 탭 고속 전환 시 Primary GET AbortController 취소 및 배경 채팅 유지 검증
+
 const debugPort = process.env.CHITCHAT_CDP_PORT || '9223';
 const appUrl = process.env.CHITCHAT_VERIFY_URL || 'http://127.0.0.1:8000';
 const responseDelayMs = 500;
 const awayDelayMs = 10;
 
 const cases = [
-  { page: 'chat', primaryPath: '/api/sessions', sourceDom: '#chat-messages' },
+  { page: 'chat', primaryPath: '/api/providers', sourceDom: '#provider-list', closePanel: true },
   { page: 'providers', primaryPath: '/api/providers', sourceDom: '#provider-list' },
   { page: 'models', primaryPath: '/api/model-profiles', sourceDom: '#model-profile-list' },
   { page: 'personas', primaryPath: '/api/personas', sourceDom: '#persona-list' },
@@ -67,6 +70,11 @@ await call('Log.enable');
 await call('Page.enable');
 await call('Page.navigate', { url: appUrl });
 await sleep(700);
+
+// #settings-panel 오픈 (채팅 워크스페이스는 배경에 유지됨)
+await evaluate(`document.getElementById('btn-open-settings-header').click()`);
+await sleep(150);
+
 await evaluate(`(() => {
   window.__rapid = { path: '', remaining: 0, started: 0, aborted: 0, completed: 0, calls: [] };
   const original = window.fetch.bind(window);
@@ -97,11 +105,42 @@ await evaluate(`(() => {
 })()`);
 
 async function navigate(page) {
-  await evaluate(`document.querySelector('[data-page="${page}"]').click()`);
+  await evaluate(`document.querySelector('#settings-panel [data-page="${page}"]').click()`);
 }
 
 const results = [];
 for (const fixture of cases) {
+  if (fixture.closePanel) {
+    // Chat-First 회귀: #settings-panel 내부 Primary GET 진행 중 패널을 닫아 채팅으로 복귀해도
+    // 진행 중 요청이 즉시 AbortController로 취소되고 채팅 워크스페이스가 유지되는지 검증한다.
+    await navigate('settings');
+    await sleep(120);
+    const errorBaseline = runtimeErrors.length;
+    await evaluate(`Object.assign(window.__rapid, {
+      path: ${JSON.stringify(fixture.primaryPath)}, remaining: 1, started: 0, aborted: 0,
+      completed: 0, calls: [],
+    })`);
+    await navigate('providers');
+    await sleep(awayDelayMs);
+    await evaluate(`document.getElementById('btn-close-settings-panel').click()`);
+    await sleep(responseDelayMs + 180);
+    const observed = await evaluate(`({
+      panelClosed: document.getElementById('settings-panel')?.style.display === 'none',
+      destinationDom: document.querySelector('#chat-workspace #chat-messages') !== null,
+      started: window.__rapid.started,
+      aborted: window.__rapid.aborted,
+      completed: window.__rapid.completed,
+      staleSideEffects: window.__rapid.completed,
+    })`);
+    const caseErrors = runtimeErrors.length - errorBaseline;
+    const pass = observed.panelClosed && observed.destinationDom
+      && observed.started === 1 && observed.aborted === 1 && observed.completed === 0
+      && observed.staleSideEffects === 0 && caseErrors === 0;
+    results.push({ page: fixture.page, away: 'chat', ...observed, runtimeErrors: caseErrors, pass });
+    await evaluate(`document.getElementById('btn-open-settings-header').click()`);
+    await sleep(120);
+    continue;
+  }
   const away = fixture.away || 'settings';
   const destinationDom = away === 'settings' ? '#settings-content' : '#persona-list';
   await navigate(away);
@@ -117,13 +156,14 @@ for (const fixture of cases) {
   await sleep(responseDelayMs + 180);
 
   const observed = await evaluate(`(() => {
-    const destination = document.querySelector('[data-page="${away}"]');
+    const destination = document.querySelector('#settings-panel [data-page="${away}"]');
     const destinationDom = ${JSON.stringify(destinationDom)};
     const sourceDom = ${JSON.stringify(fixture.sourceDom)};
     return {
       activeNav: destination?.classList.contains('active') === true,
-      destinationDom: document.querySelector(destinationDom) !== null,
-      staleDom: document.querySelector(sourceDom) !== null,
+      destinationDom: document.querySelector('#settings-panel-content ' + destinationDom) !== null,
+      staleDom: document.querySelector('#settings-panel-content ' + sourceDom) !== null,
+      chatStillMounted: document.querySelector('#chat-workspace #chat-messages') !== null,
       started: window.__rapid.started,
       aborted: window.__rapid.aborted,
       completed: window.__rapid.completed,
@@ -132,6 +172,7 @@ for (const fixture of cases) {
   })()`);
   const caseErrors = runtimeErrors.length - errorBaseline;
   const pass = observed.activeNav && observed.destinationDom && !observed.staleDom
+    && observed.chatStillMounted
     && observed.started === 1 && observed.aborted === 1 && observed.completed === 0
     && observed.staleSideEffects === 0 && caseErrors === 0;
   results.push({ page: fixture.page, away, ...observed, runtimeErrors: caseErrors, pass });

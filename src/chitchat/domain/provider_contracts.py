@@ -143,6 +143,7 @@ class ChatCompletionRequest(BaseModel):
     settings: ModelGenerationSettings
     messages: list[ChatCompletionMessage]
     stream: bool = True
+    json_mode: bool = False
 
 
 class ChatStreamChunk(BaseModel):

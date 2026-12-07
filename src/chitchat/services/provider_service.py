@@ -140,13 +140,15 @@ class ProviderService:
             msg = f"Provider가 {len(refs)}개 모델 프로필에서 사용 중: {', '.join(refs[:3])}"
             raise ValueError(msg)
 
-        # 로컬 암호화 저장소에서 API Key 삭제
+        # 로컬 암호화 저장소에서 API Key 삭제 후 단일 DB 트랜잭션으로 ModelCache+Provider 원자 삭제 (R2-M05)
         stored_secret: str | None = None
         if provider.secret_ref and provider.provider_kind != "lm_studio":
             stored_secret = self._key_store.get_key(id_, provider.provider_kind)
             self._key_store.delete_key(id_, provider.provider_kind)
 
         try:
+            if isinstance(self._repos, RepositoryRegistry):
+                return self._repos.delete_provider_atomic(id_)
             self._repos.model_cache.delete_by_provider(id_)
             return self._repos.providers.delete_by_id(id_)
         except Exception:

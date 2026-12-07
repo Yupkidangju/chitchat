@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  quality-and-tests:
+    name: Quality, Tests & DB Migration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev]"
+
+      - name: Run Ruff lint
+        run: .venv/bin/ruff check .
+
+      - name: Run Mypy type check
+        run: .venv/bin/mypy src/chitchat
+
+      - name: Run Pytest suite
+        run: .venv/bin/pytest -q
+
+      - name: Verify fresh Alembic migration & CASCADE DDL
+        run: |
+          .venv/bin/python - <<'PY'
+          import sqlite3
+          import tempfile
+          from pathlib import Path
+          from chitchat.db.migrations import run_migrations
+
+          with tempfile.TemporaryDirectory() as td:
+              db = Path(td) / "ci_fresh.sqlite3"
+              run_migrations(db)
+              con = sqlite3.connect(db)
+              fk = con.execute("PRAGMA foreign_key_check").fetchall()
+              ver = con.execute("SELECT version_num FROM alembic_version").fetchall()
+              cm_ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chat_messages'").fetchone()[0]
+              tr_ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_results'").fetchone()[0]
+              con.close()
+              assert ver == [("f94c1a7b3e20",)], f"Unexpected revision: {ver}"
+              assert fk == [], f"Foreign key check failed: {fk}"
+              assert "ON DELETE CASCADE" in cm_ddl, "chat_messages missing ON DELETE CASCADE"
+              assert tr_ddl.count("ON DELETE CASCADE") == 3, "turn_results missing ON DELETE CASCADE"
+              print("MIGRATION_OK:", ver)
+          PY
+
+      - name: Verify frontend JS syntax & zero UI chrome emojis
+        run: |
+          for f in frontend/js/*.js frontend/js/pages/*.js scripts/verify_*.mjs; do
+            node --check "$f"
+          done
+          .venv/bin/python - <<'PY'
+          import re
+          from pathlib import Path
+
+          pat = re.compile(r'[\U0001F300-\U0001FAFF\u2600-\u27BF]')
+          hits = []
+          for p in Path("frontend").rglob("*"):
+              if p.suffix in {".html", ".js", ".css"}:
+                  for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                      if pat.search(line):
+                          hits.append(f"{p}:{i}")
+          assert not hits, f"UI chrome emojis found: {hits}"
+          print("ALL_JS_OK_AND_ZERO_EMOJIS")
+          PY

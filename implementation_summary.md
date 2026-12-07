@@ -568,3 +568,69 @@ DB migration과 public WebSocket 계약 변경 전에 도메인 타입을 먼저
 - 검증: ruff PASS, mypy PASS, pytest 280 PASS, PyInstaller 108.1 MB build PASS, packaged health/index/FK smoke PASS.
 - Turn 8 보강: message당 256 KiB query preview/page 2 MiB diagnostic cursor, chat_messages composite indexes, 2 MiB 전후/100 MiB 첫·중간 위치와 1천/1만/10만 다중 세션 query-plan/latency gate.
 - Turn 6 보강: exact commitment, analyzer 64/256 KiB, session causal queue/aggregate rate, one-time capability, legacy blob preflight, cursor history/DOM 500, DOM-safe model option.
+
+---
+
+## 13. 동적 월드 리메디에이션 및 채팅 중심 UI 리팩토링 (Phase 0 ~ Phase 4, FD-01 ~ FD-13, 2026-12-07)
+
+> 상태: **Phase 0 ~ Phase 4 + Round 2 Audit Polish Pass 최종 점검 PASS — v1.3.0 릴리즈 및 CI/CD 배포**
+>
+> 기준 계약: `spec.md §19.4`, `DESIGN_DECISIONS.md DD-41 ~ DD-46`, `designs.md §21`
+>
+> 실행 증거: `docs/remediation/dynamic_world_remediation_evidence.md`
+
+### 13.1 핵심 아키텍처 변경 요약
+
+1. **데이터 보존·스트리밍 취소·스키마 단일화 (`FD-01` ~ `FD-03`)**:
+   - `ChatService.save_assistant_message()`의 스냅샷 루프 변수 섀도잉(`content` → `msg_content`)을 제거해 다중 턴 AI 응답 원문 손실을 복구했다.
+   - `_stream_ai_response()` 취소/예외 경로에서 `producer_task.cancel()` + `await asyncio.gather(producer_task, return_exceptions=True)`를 강제하고, 응답 DB 커밋 직후 `{"type": "analyzing", "message_id": ...}` 이벤트를 분리 송신하며 30초 `ping`/`pong` keepalive(120초 무응답 안전 종료)를 적용했다.
+   - `LoreEntry` 쓰기/읽기를 단일 상수(`LORE_CONTENT_MIN_LEN=1`, `LORE_CONTENT_MAX_LEN=6000`, 16 KiB UTF-8, 순서 보존 casefold 중복 제거)로 통일하고 `PromptService`가 `enabled=False`/손상 행을 경고 후 안전 스킵하도록 했다.
+   - `WorldBatchSaveRequest`·`parse_world_response()` 상한을 40개(4청크×10)로 상향하고 청크 간 중복 제목을 제거했으며, `WorldEntry.category`를 API·도메인·UI 전 계층에 연결했다.
+2. **한국어 동적 세계관 분석·2단계 컨텍스트 예산·오류 계약 (`FD-04` ~ `FD-06`)**:
+   - `PostTurnAnalyzer` 근거 검증을 연산별로 재설계(추가: 어근/키워드 앵커 또는 구조화 출력 검증 + 인젝션 방어 유지; 해소/제거: verbatim 제거, SceneState 정규화 존재 + 짧은 사유; `summary_set`: 한국어/영어 합성 요약 허용; `scene_flags`: 영어 11단어 화이트리스트 제거; `_NON_COMMITMENT_PATTERN` 한국어 오탐 제거; `scene_patch` 실패 시 `analysis_status="partial"` 격리; `SceneState` 삽입순 유지 + 32/64 FIFO 퇴거).
+   - `estimate_tokens()`를 `ceil(ascii * 0.25 + non_ascii * 1.5)` + 메시지당 `4`토큰 프레이밍으로 전환하고 Provider 400 초과 시 히스토리/로어북 50% 축소 1회 자동 재시도를 도입했다.
+   - `PromptAssembler`에 2단계 예산 우선순위(`system_base`+`current_input` → `scene_state` → 캐릭터별 독립 `dynamic_state` 선할당 후 잔여 예산 배분), `PromptOrder` 후행 배치, 역할 교대 정규화, `present_character_ids` 이름 매핑, `AIPersona` 정적/라이브 모순 및 4섹션 중복 제거를 적용했다.
+   - `app.py` 글로벌 핸들러(`ValueError`→422, `LookupError`/`KeyError`→404, `IntegrityError`→409)와 `validation_error_handler`의 구조화 `details: [{field, message}]`를 확정했다.
+3. **Alembic 실DB CASCADE·WAL 안전 백업·턴 스냅샷 개입 (`FD-08` ~ `FD-10`)**:
+   - 신규 Alembic 마이그레이션 `alembic/versions/f94c1a7b3e20_cascade_fks_indexes_and_turn_snapshots.py`에서 `batch_alter_table(..., recreate="always")`로 실제 SQLite DDL에 `chat_messages.session_id` 및 `turn_results.*_message_id` `ON DELETE CASCADE`, FK 인덱스 3종, `turn_results` 스냅샷 컬럼(`pre_scene_blob`, `pre_dynamic_blobs_json`)을 추가하고 번들 `chitchat.sqlite3`를 `head`와 동기화했다.
+   - `migrations.py` 백업 전 `PRAGMA wal_checkpoint(TRUNCATE)`와 실패 복원 시 `-wal`/`-shm` 사이드카 정리를 추가했다.
+   - 7개 플레이어 제어 API(`POST /rewind`, `POST /messages/{msg_id}/regenerate`, `POST /messages/{msg_id}/retry-analysis`, `PUT /scene-state`, `PUT /dynamic-state/{character_id}`, `POST /state/reset`, `PATCH /profile`), 기동 시 `streaming`→`stopped` 복구, `PUT /lorebooks/{id}`·`PUT /worldbooks/{id}`, `UserPersona.enabled`, `delete_ai_persona` 409 차단을 구현했다.
+4. **VibeSmith 심리 루프·연관 기억 검색·어댑터 마감 (`FD-11`, `FD-12`)**:
+   - `PostTurnAnalyzer`에 전체 캐릭터 `id ↔ name` 매핑과 압축 VibeSmith 심리 정책을 주입하고 `topic_comfort`/`active_defense_strategy` 갱신 경로를 `DynamicStateEngine.apply_analysis()`에 통합했다.
+   - `memories` 테이블을 `mem.id` 보존 upsert + 32개 초과 아카이브 보존 + 키워드·감정 영향도·최신성 기반 상위 6개 연관 기억 검색 저장소로 승격했다.
+   - 64메시지 초과 시 `SceneState.rolling_digest` 롤링 요약, 관계 80+ 상승폭 50% 체감 감쇠, 감정 기본선 회귀, 직전 `TurnResult` 연속성 블록 주입, `capability_mapper`/Gemini/OpenRouter/LM Studio 어댑터 보강(`supports_json_mode`, `chunk.text` 가드, trailing usage-only 청크, `stream=False`, 런타임 `supported_parameters`/`max_output_tokens`)을 완성했다.
+5. **채팅 중심 3-존 UI · 클릭 오픈 `#settings-panel` · Monochrome Editorial B&W 테마 (`FD-07`, `FD-13`, `MED-06`)**:
+   - 상시 `#sidebar`를 제거하고 `100vh` 3-존 워크스페이스(`#session-rail` 240px / `#chat-stage` 1fr max 760px / `#dynamic-state-panel` 320px)와 클릭 오픈 `#settings-panel`(`role="dialog" aria-modal="true"`, 9개 `data-page` 탭, 열기/닫기 중 활성 세션·WS·스크롤 무중단 유지)로 재편했다.
+   - `frontend/css/variables.css`에 라이트(기본)/다크 무채색 팔레트·누락 CSS 변수 6종·`--font-size-base`(`13px`/`15px`/`17px`)를 정의하고, `frontend/js/icons.js`(단색 1.5px SVG)와 스택형 `frontend/js/dialog.js`를 도입해 UI 크롬 이모지를 0건으로 정리했다.
+
+### 13.2 주요 신규·갱신 파일 책임
+
+| 파일 | 책임 |
+|---|---|
+| `alembic/versions/f94c1a7b3e20_cascade_fks_indexes_and_turn_snapshots.py` | 실DB `ON DELETE CASCADE` 재생성, FK 인덱스 3종, `turn_results` 직전 스냅샷 컬럼 |
+| `src/chitchat/services/dynamic_state_engine.py` | 관계 체감 감쇠, `topic_comfort`/`active_defense_strategy`, 감정 기본선 회귀, `score_and_select_memories()` |
+| `src/chitchat/services/post_turn_analyzer.py` | 연산별 근거 검증, 한국어 오탐 제거, `partial` 격리, 다중 캐릭터 VibeSmith 심리 주입 |
+| `src/chitchat/domain/prompt_blocks.py` / `prompt_assembler.py` | 한국어 가중 `estimate_tokens()`, 2단계 예산 배분, 후행 슬롯·역할 교대 정규화 |
+| `frontend/js/icons.js` | UI 크롬용 단색 1.5px stroke 인라인 SVG 아이콘 레지스트리(Zero-Emoji) |
+| `frontend/js/dialog.js` | `dialogStack` 기반 중첩 모달 및 `#settings-panel` 포커스 트랩·복원 컨트롤러 |
+| `frontend/js/app.js` / `index.html` / `css/variables.css` | Chat-First 3-존 셸, WS 무중단 `#settings-panel` 라우터, Monochrome Editorial B&W 라이트/다크 토큰 |
+| `tests/test_phase0_remediation.py` ~ `test_phase3_remediation.py` | Phase 0~3 RED→GREEN 회귀 테스트 26건 |
+| `tests/test_round2_batch_a.py`, `tests/test_round2_batch_b.py` | Round 2 Polish Pass RED→GREEN 회귀 테스트 11건 (`R2-H01`~`H06`, `R2-M01`~`M06`, 누적 `407 passed`) |
+| `scripts/verify_phase4_chat_first_ui.mjs` (+ 기존 3종 SPA 스크립트 갱신) | `#settings-panel`·3-존 Chat-First·B&W 이중 테마·키보드/포커스 트랩·동일 WS/스크롤 유지·반응형·Phase 0~2 액션 실브라우저 E2E |
+
+### 13.3 Phase 0~4 및 Round 2 Polish Pass 최종 검증 근거 요약 (v1.3.0 릴리즈)
+
+- **Round 2 Polish Pass 반영 (`DD-46`, `R2-H01`~`R2-H11`, `R2-M01`~`R2-M09`)**:
+  - **Batch A (DB/상태 무결성)**: `reset_session_states_tx()` 단일 트랜잭션 `MemoryRow` 일괄 삭제(`R2-H01`), `rollback_messages_and_restore_snapshot()` 세션 어시스턴트 턴 수(`restored_turn_number`) 기준 메모리 정리 및 사후 캐릭터 프루닝(`R2-H02`), `retry_turn_analysis()` 최신 턴 한정 + `partial` 선복원(`R2-H03`), 스트리밍 중 FD-10 즉시 409 및 쌍 `user` 동시 되감기(`R2-M04`), 프로필 수정 기존 세션 동기화·SQL CAS·`rolling_digest` PUT·`delete_provider_atomic()`(`R2-M05`), `CancelledError` `streaming` 가드(`R2-H07`).
+  - **Batch B (분석·컨텍스트·어댑터)**: `claim_bridged` 타깃↔클레임 앵커·`character_enter/leave` 발화 이름 근거 강제(`R2-H04`), Post-History `current_input` 구조화 사용자 프리픽스 결합(`R2-H05`), OpenRouter/LM Studio `ProviderApiError` HTTP 400 오버플로 재시도 및 빈 히스토리 월드/로어 50% 축소(`R2-H06`), 균형 슬라이딩 `rolling_digest` 및 `defer()` 경량 `turn_results` 조회(`R2-M01`, `R2-M02`), `PostTurnAnalyzer` capability 적용·`player_commitments` 항목 격리·`no_change` 감정 회귀(`R2-M03`), 부재 부모 북 404 및 비도메인 `ValueError` 정제(`R2-M06`).
+  - **Batch C (프론트엔드·A11y·E2E)**: `analyzing`/committed 응답 보존 및 `재분석` 노출·`stopStreaming()` 서버 확인 대기(`R2-H07`), `resetSessionComposerCaches()`·마지막 버블 `재생성` 한정·WS 단절 시 입력 복원(`R2-H08`), `apiError()` 422 `details` 노출(`R2-H09`), `dialog.js` `document`-level `keydown` 위임·`tabindex="-1"`·`Ctrl+,` z-index 역전 차단(`R2-H10`), 고대비 `--block-1`..`--block-9` 및 WCAG AA 대비·`<600px`/`<1024px` 반응형·단일 `role="tablist"`·E2E 보강(`R2-H11`, `R2-M07`, `R2-M08`).
+- **최종 통합 점검 관측 결과 (v1.3.0 릴리즈 승인)**:
+  - `.venv/bin/pytest -q`: `407 passed, 498 warnings` (0 failed; Batch A `5 passed`, Batch B `6 passed`, 기존 396건 전원 통과)
+  - `.venv/bin/ruff check .`: `All checks passed!` (0 errors)
+  - `.venv/bin/mypy src/chitchat`: `Success: no issues found in 58 source files`
+  - JS/MJS 구문 & 이모지 스캔: 22개 JS/MJS `ALL_JS_OK`, `EMOJI_HITS: 0`
+  - 실DB Alembic 검증(`/tmp` 격리): 신규 DB·레거시 `a1c6a13881f4` 업그레이드 DB·번들 `chitchat.sqlite3` 모두 `f94c1a7b3e20`, `sqlite_master` `ON DELETE CASCADE` 확인, `PRAGMA foreign_key_check == []`
+  - 실브라우저 E2E (Chrome CDP 1440×900, 코더 스웜 검증): `verify_spa_lifecycle.mjs 2`, `verify_spa_rapid_navigation.mjs`, `verify_spa_mutation_navigation.mjs`, `verify_phase4_chat_first_ui.mjs` 4종 모두 `pass: true, runtimeErrors: 0`
+  - CI/CD & 패키징 빌드: `.github/workflows/ci.yml` & `.github/workflows/release.yml` 구성 및 `.venv/bin/python scripts/build.py --skip-tests --clean --zip` (`v1.3.0`) 패키징 스모크 확인
+  - Sealed 문서 무결성: `ZERO_SEALED_DOCS_MODIFIED` (`docs/multi_audit/1`~`8`, `docs/remediation/turn2`~`turn8`, `dynamic_world_audit_report.md`, `dynamic_world_round2_audit_report.md` 무변경)
+- 잔여 리스크: 실 외부 클라우드 API 키 기반 수동 장시간 RP 미실행(Mock Provider·실DB·실브라우저로 대체), 로컬 프록시 환경에서는 loopback 호출 시 `NO_PROXY=127.0.0.1,localhost` 필요.

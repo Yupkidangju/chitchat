@@ -23,6 +23,13 @@ from chitchat.db.models import (
 )
 from chitchat.db.repositories import RepositoryRegistry
 from chitchat.domain.ids import new_id
+from chitchat.domain.profiles import (
+    LORE_KEY_MAX_LEN,
+    LORE_KEYS_MAX_COUNT,
+    LORE_KEYS_MIN_COUNT,
+    normalize_lore_activation_keys,
+    validate_lore_content,
+)
 from chitchat.domain.prompt_order import normalize_prompt_order
 from chitchat.domain.provider_contracts import ModelGenerationSettings
 
@@ -148,13 +155,18 @@ class ProfileService:
     def delete_ai_persona(self, id_: str) -> bool:
         """[v1.0.0] AIPersona를 삭제한다.
 
-        ChatProfile이 이 AIPersona를 참조 중이면 삭제를 차단한다.
+        ChatProfile 또는 활성 세션의 DynamicState가 이 AIPersona를 참조 중이면 삭제를 차단한다. (FD-09)
         """
         # ChatProfile 참조 검사
         profiles = self._repos.chat_profiles.get_all()
         refs = [cp.name for cp in profiles if id_ in json.loads(cp.ai_persona_ids_json)]
         if refs:
             msg = f"AIPersona가 {len(refs)}개 채팅 프로필에서 사용 중: {', '.join(refs[:3])}"
+            raise ValueError(msg)
+        # FD-09 / HIGH-08: 세션 DynamicState 참조 검사 (고아 상태 방지)
+        ds_refs = self._repos.dynamic_states.get_by_character(id_)
+        if ds_refs:
+            msg = f"AIPersona가 {len(ds_refs)}개 세션의 동적 상태에서 사용 중입니다."
             raise ValueError(msg)
         return self._repos.ai_personas.delete_by_id(id_)
 
@@ -172,10 +184,14 @@ class ProfileService:
         description: str = "",
         existing_id: str | None = None,
     ) -> LorebookRow:
+        existing = self._repos.lorebooks.get_by_id(existing_id) if existing_id else None
+        now = datetime.now(timezone.utc).isoformat()
         row = LorebookRow(
             id=existing_id or new_id("lb_"),
             name=name,
             description=description,
+            created_at=existing.created_at if existing is not None else now,
+            updated_at=now,
         )
         saved = self._repos.lorebooks.upsert(row)
         logger.info("Lorebook 저장: %s", saved.name)
@@ -208,16 +224,19 @@ class ProfileService:
         enabled: bool = True,
         existing_id: str | None = None,
     ) -> LoreEntryRow:
-        self._ensure_utf8(content, 16 * 1024, "LoreEntry.content")
-        if not 1 <= len(activation_keys) <= 16 or any(
-            not key.strip() or len(key) > 80 for key in activation_keys
-        ):
+        if self._repos.lorebooks.get_by_id(lorebook_id) is None:
+            raise LookupError("Lorebook을 찾을 수 없습니다.")
+        validate_lore_content(content)
+        normalized_keys = normalize_lore_activation_keys(
+            activation_keys, max_key_len=LORE_KEY_MAX_LEN,
+        )
+        if not LORE_KEYS_MIN_COUNT <= len(normalized_keys) <= LORE_KEYS_MAX_COUNT:
             raise ValueError("LoreEntry activation_keys가 유효하지 않습니다.")
         row = LoreEntryRow(
             id=existing_id or new_id("le_"),
             lorebook_id=lorebook_id,
             title=title,
-            activation_keys_json=json.dumps(activation_keys, ensure_ascii=False),
+            activation_keys_json=json.dumps(normalized_keys, ensure_ascii=False),
             content=content,
             priority=priority,
             enabled=int(enabled),
@@ -243,10 +262,14 @@ class ProfileService:
         description: str = "",
         existing_id: str | None = None,
     ) -> WorldbookRow:
+        existing = self._repos.worldbooks.get_by_id(existing_id) if existing_id else None
+        now = datetime.now(timezone.utc).isoformat()
         row = WorldbookRow(
             id=existing_id or new_id("wb_"),
             name=name,
             description=description,
+            created_at=existing.created_at if existing is not None else now,
+            updated_at=now,
         )
         saved = self._repos.worldbooks.upsert(row)
         logger.info("Worldbook 저장: %s", saved.name)
@@ -278,6 +301,8 @@ class ProfileService:
         enabled: bool = True,
         existing_id: str | None = None,
     ) -> WorldEntryRow:
+        if self._repos.worldbooks.get_by_id(worldbook_id) is None:
+            raise LookupError("Worldbook을 찾을 수 없습니다.")
         self._ensure_utf8(content, 16 * 1024, "WorldEntry.content")
         row = WorldEntryRow(
             id=existing_id or new_id("we_"),
@@ -300,7 +325,7 @@ class ProfileService:
     ) -> list[LoreEntryRow]:
         """승인된 Lore draft를 deterministic id로 원자적/idempotent 저장한다."""
         if self._repos.lorebooks.get_by_id(lorebook_id) is None:
-            raise ValueError("Lorebook을 찾을 수 없습니다.")
+            raise LookupError("Lorebook을 찾을 수 없습니다.")
         sf = self._repos.lore_entries._session_factory
         saved: list[LoreEntryRow] = []
         with sf() as session:
@@ -342,7 +367,7 @@ class ProfileService:
     ) -> list[WorldEntryRow]:
         """승인된 World draft를 category와 함께 원자적/idempotent 저장한다."""
         if self._repos.worldbooks.get_by_id(worldbook_id) is None:
-            raise ValueError("Worldbook을 찾을 수 없습니다.")
+            raise LookupError("Worldbook을 찾을 수 없습니다.")
         sf = self._repos.world_entries._session_factory
         saved: list[WorldEntryRow] = []
         with sf() as session:
@@ -421,13 +446,14 @@ class ProfileService:
         if capability.max_output_tokens is not None and settings.max_output_tokens > capability.max_output_tokens:
             raise ValueError("max_output_tokens가 model capability를 초과합니다.")
         now = datetime.now(timezone.utc).isoformat()
+        existing = self._repos.model_profiles.get_by_id(existing_id) if existing_id else None
         row = ModelProfileRow(
             id=existing_id or new_id("mp_"),
             name=name,
             provider_profile_id=provider_profile_id,
             model_id=model_id,
             settings_json=settings_json,
-            created_at=now,
+            created_at=existing.created_at if existing is not None else now,
             updated_at=now,
         )
         saved = self._repos.model_profiles.upsert(row)
@@ -476,6 +502,10 @@ class ProfileService:
             persona = self._repos.ai_personas.get_by_id(persona_id)
             if persona is None or not persona.enabled:
                 raise ValueError(f"활성 AIPersona를 찾을 수 없습니다: {persona_id}")
+        if len(lorebook_ids) > 10 or len(set(lorebook_ids)) != len(lorebook_ids):
+            raise ValueError("ChatProfile의 lorebook_ids는 중복 없이 최대 10개까지 허용됩니다.")
+        if len(worldbook_ids) > 10 or len(set(worldbook_ids)) != len(worldbook_ids):
+            raise ValueError("ChatProfile의 worldbook_ids는 중복 없이 최대 10개까지 허용됩니다.")
         for lorebook_id in lorebook_ids:
             if self._repos.lorebooks.get_by_id(lorebook_id) is None:
                 raise ValueError(f"Lorebook을 찾을 수 없습니다: {lorebook_id}")
@@ -483,6 +513,7 @@ class ProfileService:
             if self._repos.worldbooks.get_by_id(worldbook_id) is None:
                 raise ValueError(f"Worldbook을 찾을 수 없습니다: {worldbook_id}")
         now = datetime.now(timezone.utc).isoformat()
+        existing = self._repos.chat_profiles.get_by_id(existing_id) if existing_id else None
         try:
             raw_prompt_order = json.loads(prompt_order_json)
         except json.JSONDecodeError as exc:
@@ -499,12 +530,66 @@ class ProfileService:
             worldbook_ids_json=json.dumps(worldbook_ids),
             prompt_order_json=prompt_order_json,
             system_base=system_base,
-            created_at=now,
+            created_at=existing.created_at if existing is not None else now,
             updated_at=now,
         )
         saved = self._repos.chat_profiles.upsert(row)
+        if existing is not None:
+            # R2-M05: 기존 ChatProfile 수정 시 해당 프로필을 사용하는 비스트리밍 세션의 신규 캐릭터 DynamicState/SceneState 동기화
+            self._sync_sessions_for_chat_profile(saved.id, ai_persona_ids, now)
         logger.info("ChatProfile 저장: %s", saved.name)
         return saved
+
+    def _sync_sessions_for_chat_profile(
+        self,
+        chat_profile_id: str,
+        active_persona_ids: list[str],
+        now_iso: str,
+    ) -> None:
+        from chitchat.db.models import DynamicStateRow
+        from chitchat.domain.scene import SceneState
+        from chitchat.services.dynamic_state_engine import DynamicStateEngine
+        from chitchat.services.state_codec import decode_scene_state
+
+        dse = DynamicStateEngine()
+        active_set = set(active_persona_ids)
+        sessions = [
+            s for s in self._repos.chat_sessions.get_all()
+            if s.chat_profile_id == chat_profile_id and s.status != "streaming"
+        ]
+        for session in sessions:
+            for pid in active_persona_ids:
+                if self._repos.dynamic_states.get_by_character_session(pid, session.id) is None:
+                    persona = self._repos.ai_personas.get_by_id(pid)
+                    if persona is not None and persona.enabled:
+                        init_state = dse.create_initial_state_from_persona(persona, session.id)
+                        self._repos.dynamic_states.upsert(DynamicStateRow(
+                            id=new_id("state_"),
+                            character_id=pid,
+                            session_id=session.id,
+                            state_blob=dse.compress_state(init_state),
+                            version=init_state.version,
+                            turn_count=0,
+                            updated_at=now_iso,
+                        ))
+            scene_row = self._repos.scene_states.get_by_session_id(session.id)
+            if scene_row is not None:
+                scene = decode_scene_state(scene_row.state_blob, expected_session_id=session.id)
+                kept = [cid for cid in scene.present_character_ids if cid in active_set]
+                for pid in active_persona_ids:
+                    if pid not in kept:
+                        kept.append(pid)
+                if kept != scene.present_character_ids:
+                    merged = scene.model_dump()
+                    merged["present_character_ids"] = kept
+                    merged["revision"] = scene.revision + 1
+                    merged["updated_at_iso"] = now_iso
+                    next_scene = SceneState.model_validate(merged)
+                    self._repos.cas_update_scene_state(
+                        session_id=session.id,
+                        expected_revision=scene.revision,
+                        next_scene=next_scene,
+                    )
 
     def delete_chat_profile(self, id_: str) -> bool:
         """[v1.0.0] ChatProfile을 삭제한다.
@@ -520,16 +605,18 @@ class ProfileService:
         return self._repos.chat_profiles.delete_by_id(id_)
 
     def update_chat_profile_prompt_order(self, profile_id: str, prompt_order_json: str) -> ChatProfileRow:
-        """[v0.1.3] ChatProfile의 prompt_order_json만 갱신한다.
-
-        PromptOrderPage에서 순서 변경 시 호출된다.
-        기존 프로필의 다른 필드는 유지하고 prompt_order_json만 교체한다.
-        """
+        """[v0.1.3] ChatProfile의 prompt_order_json만 정규화·검증 후 갱신한다. (R2-M06)"""
         cp = self._repos.chat_profiles.get_by_id(profile_id)
         if not cp:
             msg = f"ChatProfile을 찾을 수 없습니다: {profile_id}"
-            raise ValueError(msg)
-        cp.prompt_order_json = prompt_order_json
+            raise LookupError(msg)
+        try:
+            raw_prompt_order = json.loads(prompt_order_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError("prompt_order_json은 유효한 JSON이어야 합니다.") from exc
+        cp.prompt_order_json = json.dumps(
+            normalize_prompt_order(raw_prompt_order), ensure_ascii=False,
+        )
         saved = self._repos.chat_profiles.upsert(cp)
         logger.info("ChatProfile 프롬프트 순서 갱신: %s", saved.name)
         return saved

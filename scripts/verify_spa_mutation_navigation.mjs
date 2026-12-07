@@ -1,3 +1,6 @@
+// scripts/verify_spa_mutation_navigation.mjs
+// Phase 4 (FD-13): #settings-panel 탭 이동 중 UserPersona/Settings durable mutation 검증
+
 const debugPort = process.env.CHITCHAT_CDP_PORT || '9223';
 const appUrl = process.env.CHITCHAT_VERIFY_URL || 'http://127.0.0.1:8000';
 const responseDelayMs = 500;
@@ -55,7 +58,11 @@ await call('Page.enable');
 await call('Page.navigate', { url: appUrl });
 await sleep(700);
 
-const fixturePrefix = `turn7-${Date.now()}`;
+// #settings-panel 오픈
+await evaluate(`document.getElementById('btn-open-settings-header').click()`);
+await sleep(150);
+
+const fixturePrefix = `phase4-mut-${Date.now()}`;
 const basePersona = await evaluate(`fetch('/api/user-personas', {
   method: 'POST', headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({ name: '${fixturePrefix}-base', description: 'base' }),
@@ -103,7 +110,7 @@ await evaluate(`(() => {
 })()`);
 
 async function navigate(page) {
-  await evaluate(`document.querySelector('[data-page="${page}"]').click()`);
+  await evaluate(`document.querySelector('#settings-panel [data-page="${page}"]').click()`);
   await sleep(120);
 }
 
@@ -124,8 +131,8 @@ async function observe(destination, destinationDom, errorBaseline) {
     const abortToasts = [...document.querySelectorAll('.toast')]
       .filter(toast => /Abort|aborted|취소|실패/.test(toast.textContent)).length;
     return {
-      activeNav: document.querySelector('[data-page="${destination}"]')?.classList.contains('active') === true,
-      destinationDom: document.querySelector(${JSON.stringify(destinationDom)}) !== null,
+      activeNav: document.querySelector('#settings-panel [data-page="${destination}"]')?.classList.contains('active') === true,
+      destinationDom: document.querySelector('#settings-panel-content ' + ${JSON.stringify(destinationDom)}) !== null,
       started: durable.started, aborted: durable.aborted, completed: durable.completed,
       signalAttached: durable.signalAttached, abortToasts,
       runtimeErrors: ${runtimeErrors.length} - ${errorBaseline},

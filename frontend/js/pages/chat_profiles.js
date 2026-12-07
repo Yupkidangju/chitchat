@@ -7,6 +7,9 @@
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
 import { activateDialog, closeDialog } from '../dialog.js';
 
+// 편집 모달에 기존 ChatProfile 데이터를 전달하기 위한 캐시
+let chatProfileById = new Map();
+
 /**
  * 채팅 프로필 페이지를 렌더링한다.
  * @param {HTMLElement} container - #page-container
@@ -15,7 +18,7 @@ export async function renderChatProfiles(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
-        <h2 class="card-title" style="margin: 0;">🎯 채팅 프로필</h2>
+        <h2 class="card-title" style="margin: 0;">채팅 프로필</h2>
         <button class="btn btn-primary" id="btn-add-chat-profile">+ 새 채팅 프로필</button>
       </div>
       <div id="chat-profile-list">
@@ -29,7 +32,7 @@ export async function renderChatProfiles(container, { signal } = {}) {
   if (signal?.aborted) return;
 
   document.getElementById('btn-add-chat-profile').addEventListener('click', () => {
-    showChatProfileForm();
+    showChatProfileForm(null, signal);
   });
 
   // [v1.1.1] 이벤트 위임 — data-action 기반 핸들러
@@ -39,6 +42,11 @@ export async function renderChatProfiles(container, { signal } = {}) {
     e.stopPropagation();
     const actionId = el.dataset.id;
     switch (el.dataset.action) {
+      case 'editChatProfile': {
+        const profile = chatProfileById.get(actionId);
+        if (profile) showChatProfileForm(profile, signal);
+        break;
+      }
       case 'deleteChatProfile': deleteChatProfile(actionId); break;
       case 'closeModal': {
         const mid = el.dataset.modalId;
@@ -54,9 +62,11 @@ export async function renderChatProfiles(container, { signal } = {}) {
  */
 async function loadChatProfiles(signal) {
   const listEl = document.getElementById('chat-profile-list');
+  if (!listEl) return;
   try {
     const profiles = await apiGet('/chat-profiles', { signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || !listEl.isConnected) return;
+    chatProfileById = new Map(profiles.map(p => [p.id, p]));
     if (profiles.length === 0) {
       listEl.innerHTML = `
         <div style="text-align: center; padding: 2rem; color: var(--text-secondary);">
@@ -76,6 +86,7 @@ async function loadChatProfiles(signal) {
           </span>
         </div>
         <div class="profile-actions">
+          <button class="btn btn-sm" data-action="editChatProfile">편집</button>
           <button class="btn btn-sm btn-danger" data-action="deleteChatProfile">삭제</button>
         </div>
       </div>
@@ -83,7 +94,7 @@ async function loadChatProfiles(signal) {
     listEl.querySelectorAll('.profile-card').forEach((card, index) => {
       const id = profiles[index].id;
       card.dataset.id = id;
-      card.querySelector('[data-action]').dataset.id = id;
+      card.querySelectorAll('[data-action]').forEach(action => { action.dataset.id = id; });
     });
   } catch (err) {
     if (err.name === 'AbortError') return;
@@ -93,26 +104,30 @@ async function loadChatProfiles(signal) {
 }
 
 /**
- * ChatProfile 생성 폼을 표시한다.
+ * ChatProfile 생성/수정 폼을 표시한다.
  */
-async function showChatProfileForm() {
+async function showChatProfileForm(existing = null, signal) {
   const modal = document.getElementById('cp-form-modal');
+  if (!modal) return;
   modal.style.display = 'flex';
 
   // 의존 데이터 병렬 로드
   let [modelProfiles, personas, lorebooks, worldbooks] = [[], [], [], []];
   try {
     [modelProfiles, personas, lorebooks, worldbooks] = await Promise.all([
-      apiGet('/model-profiles'),
-      apiGet('/personas'),
-      apiGet('/lorebooks'),
-      apiGet('/worldbooks'),
+      apiGet('/model-profiles', { signal }),
+      apiGet('/personas', { signal }),
+      apiGet('/lorebooks', { signal }),
+      apiGet('/worldbooks', { signal }),
     ]);
-  } catch { /* 빈 배열 유지 */ }
+  } catch (err) {
+    if (err.name === 'AbortError' || signal?.aborted) return;
+  }
+  if (signal?.aborted || !modal.isConnected) return;
 
   modal.innerHTML = `
     <div class="modal-content card" style="max-height: 85vh; overflow-y: auto;">
-      <h3 class="card-title">새 채팅 프로필 추가</h3>
+      <h3 class="card-title">${existing ? '채팅 프로필 수정' : '새 채팅 프로필 추가'}</h3>
       <form id="chat-profile-form">
         <div class="form-group">
           <label>프로필 이름</label>
@@ -141,7 +156,7 @@ async function showChatProfileForm() {
           <textarea id="cp-system-base" class="input" rows="4" placeholder="시스템 기본 지시사항..."></textarea>
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">생성</button>
+          <button type="submit" class="btn btn-primary">${existing ? '수정' : '생성'}</button>
           <button type="button" class="btn" data-action="closeModal" data-modal-id="cp-form-modal">취소</button>
         </div>
       </form>
@@ -152,22 +167,31 @@ async function showChatProfileForm() {
     const option = document.createElement('option'); option.value = model.id;
     option.textContent = `${model.name} (${model.model_id})`; modelSelect.appendChild(option);
   }
-  const populateChecks = (id, items) => {
+  const selectedPersonas = new Set(existing?.ai_persona_ids || []);
+  const selectedLorebooks = new Set(existing?.lorebook_ids || []);
+  const selectedWorldbooks = new Set(existing?.worldbook_ids || []);
+  const populateChecks = (id, items, selectedSet) => {
     const target = document.getElementById(id);
     if (!items.length) { const text = document.createElement('p'); text.className = 'text-secondary'; text.textContent = '등록된 항목이 없습니다'; target.appendChild(text); return; }
     for (const item of items) {
       const label = document.createElement('label'); label.className = 'checkbox-item';
       const input = document.createElement('input'); input.type = 'checkbox'; input.value = item.id;
+      input.checked = selectedSet.has(item.id);
       label.append(input, document.createTextNode(` ${item.name}`)); target.appendChild(label);
     }
   };
-  populateChecks('cp-personas', personas); populateChecks('cp-lorebooks', lorebooks); populateChecks('cp-worldbooks', worldbooks);
-  activateDialog(modal, { initialFocus: '#cp-name', label: 'Chat profile 생성' });
+  populateChecks('cp-personas', personas, selectedPersonas);
+  populateChecks('cp-lorebooks', lorebooks, selectedLorebooks);
+  populateChecks('cp-worldbooks', worldbooks, selectedWorldbooks);
+  document.getElementById('cp-name').value = existing?.name || '';
+  if (existing?.model_profile_id) modelSelect.value = existing.model_profile_id;
+  document.getElementById('cp-system-base').value = existing?.system_base || '';
+  activateDialog(modal, { initialFocus: '#cp-name', label: existing ? 'Chat profile 편집' : 'Chat profile 생성' });
 
   // 폼 제출
   document.getElementById('chat-profile-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const modelId = document.getElementById('cp-model').value;
+    const modelId = modelSelect.value;
     if (!modelId) {
       showToast('모델 프로필을 선택해주세요.', 'warning');
       return;
@@ -178,26 +202,40 @@ async function showChatProfileForm() {
       [...document.querySelectorAll(`#${containerId} input[type="checkbox"]:checked`)]
         .map(cb => cb.value);
 
+    const aiPersonaIds = getChecked('cp-personas');
+    if (aiPersonaIds.length === 0) {
+      showToast('AI 페르소나를 최소 1명 선택해주세요.', 'warning');
+      return;
+    }
+
+    const defaultPromptOrder = JSON.stringify([
+      { kind: 'system_base', enabled: true, order_index: 0 },
+      { kind: 'ai_persona', enabled: true, order_index: 10 },
+      { kind: 'worldbook', enabled: true, order_index: 20 },
+      { kind: 'lorebook', enabled: true, order_index: 30 },
+      { kind: 'user_persona', enabled: true, order_index: 40 },
+      { kind: 'chat_history', enabled: true, order_index: 50 },
+      { kind: 'current_input', enabled: true, order_index: 60 },
+    ]);
+
     const body = {
       name: document.getElementById('cp-name').value,
       model_profile_id: modelId,
-      ai_persona_ids: getChecked('cp-personas'),
+      ai_persona_ids: aiPersonaIds,
       lorebook_ids: getChecked('cp-lorebooks'),
       worldbook_ids: getChecked('cp-worldbooks'),
-      prompt_order_json: JSON.stringify([
-        { kind: 'system_base', enabled: true, order_index: 0 },
-        { kind: 'ai_persona', enabled: true, order_index: 10 },
-        { kind: 'worldbook', enabled: true, order_index: 20 },
-        { kind: 'lorebook', enabled: true, order_index: 30 },
-        { kind: 'user_persona', enabled: true, order_index: 40 },
-        { kind: 'chat_history', enabled: true, order_index: 50 },
-        { kind: 'current_input', enabled: true, order_index: 60 },
-      ]),
+      prompt_order_json: existing?.prompt_order_json || defaultPromptOrder,
       system_base: document.getElementById('cp-system-base').value,
     };
 
     try {
-      await apiPost('/chat-profiles', body);
+      if (existing) {
+        await apiPut(`/chat-profiles/${existing.id}`, body);
+        showToast('채팅 프로필이 수정되었습니다.', 'success');
+      } else {
+        await apiPost('/chat-profiles', body);
+        showToast('채팅 프로필이 생성되었습니다.', 'success');
+      }
       closeDialog(modal);
       await loadChatProfiles();
     } catch (err) {

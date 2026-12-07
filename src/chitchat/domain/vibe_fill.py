@@ -16,6 +16,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from chitchat.domain.profiles import (
+    LORE_CONTENT_MAX_BYTES,
+    LORE_CONTENT_MAX_LEN,
+    LORE_CONTENT_MIN_LEN,
+)
+
 logger = logging.getLogger(__name__)
 
 # [v0.3.0] 출력 언어 코드 → 자연어 이름 매핑
@@ -29,7 +35,9 @@ OUTPUT_LANGUAGE_NAMES: dict[str, str] = {
 DEFAULT_OUTPUT_LANGUAGE = "ko"
 MAX_VIBE_JSON_BYTES = 256 * 1024
 MAX_GENERATED_ENTRIES = 10
-MAX_ENTRY_CONTENT_BYTES = 16 * 1024
+# FD-03 / CRIT-05: Worldbook 4청크(최대 10개씩) 전체 승인 상한
+MAX_WORLD_BATCH_ENTRIES = 40
+MAX_ENTRY_CONTENT_BYTES = LORE_CONTENT_MAX_BYTES
 MAX_ENTRY_KEYS = 16
 MAX_ENTRY_KEY_CHARS = 80
 MAX_PERSONA_FIELD_CHARS = 2_000
@@ -629,23 +637,31 @@ def parse_lore_response(raw_text: str) -> LoreFillResult:
                 return result
             key = raw_key.strip()
             normalized_key = key.casefold()
-            if (
-                not 1 <= len(key) <= MAX_ENTRY_KEY_CHARS
-                or normalized_key in local_keys
-                or normalized_key in seen_keys
-            ):
+            if not 1 <= len(key) <= MAX_ENTRY_KEY_CHARS or normalized_key in seen_keys:
                 result.error = f"Lore 엔트리 #{i + 1} activation key가 비었거나 중복/초과입니다."
                 return result
+            # FD-03 / CRIT-04: 동일 엔트리 내 casefold 중복 키는 순서 보존으로 자동 중복 제거
+            if normalized_key in local_keys:
+                continue
             keys.append(key)
             local_keys.add(normalized_key)
+        if not 2 <= len(keys) <= MAX_ENTRY_KEYS:
+            result.error = f"Lore 엔트리 #{i + 1} 중복 제거 후 activation_keys는 2~16개여야 합니다."
+            return result
         seen_keys.update(local_keys)
 
         if not isinstance(item.get("content"), str):
             result.error = f"Lore 엔트리 #{i + 1} content는 문자열이어야 합니다."
             return result
         content = item["content"].strip()
-        if not content or len(content.encode("utf-8")) > MAX_ENTRY_CONTENT_BYTES:
-            result.error = f"Lore 엔트리 #{i + 1} content가 비었거나 16 KiB를 초과합니다."
+        if (
+            not LORE_CONTENT_MIN_LEN <= len(content) <= LORE_CONTENT_MAX_LEN
+            or len(content.encode("utf-8")) > LORE_CONTENT_MAX_BYTES
+        ):
+            result.error = (
+                f"Lore 엔트리 #{i + 1} content는 {LORE_CONTENT_MIN_LEN}~{LORE_CONTENT_MAX_LEN}자"
+                " 및 UTF-8 16 KiB 이하여야 합니다."
+            )
             return result
 
         raw_priority = item.get("priority")
@@ -873,10 +889,13 @@ def parse_world_response(
     raw_text: str,
     *,
     allowed_categories: set[str] | None = None,
+    max_entries: int = MAX_WORLD_BATCH_ENTRIES,
+    deduplicate_titles: bool = True,
 ) -> WorldFillResult:
     """LLM 응답에서 세계관 엔트리 JSON 배열을 추출하고 파싱한다.
 
     parse_lore_response와 유사하지만, category 필드를 추가로 검증한다.
+    FD-03 / CRIT-05: 4청크 통합 승인(최대 40개)을 수용하며 청크 간 중복 제목을 순서 보존으로 중복 제거한다.
 
     Args:
         raw_text: LLM의 원문 응답.
@@ -899,8 +918,8 @@ def parse_world_response(
         result.error = "응답이 JSON 배열이 아닙니다."
         return result
 
-    if not 1 <= len(data) <= MAX_GENERATED_ENTRIES:
-        result.error = "엔트리는 1~10개여야 합니다."
+    if not 1 <= len(data) <= max_entries:
+        result.error = f"엔트리는 1~{max_entries}개여야 합니다."
         return result
 
     valid_entries: list[dict[str, Any]] = []
@@ -918,17 +937,25 @@ def parse_world_response(
             return result
         title = item["title"].strip()
         normalized_title = title.casefold()
-        if not 1 <= len(title) <= 120 or normalized_title in seen_titles:
-            result.error = f"World 엔트리 #{i + 1} title이 비었거나 중복/초과입니다."
+        if not 1 <= len(title) <= 120:
+            result.error = f"World 엔트리 #{i + 1} title이 비었거나 초과입니다."
             return result
-        seen_titles.add(normalized_title)
+        if normalized_title in seen_titles and not deduplicate_titles:
+            result.error = f"World 엔트리 #{i + 1} title이 중복입니다."
+            return result
 
         if not isinstance(item.get("content"), str):
             result.error = f"World 엔트리 #{i + 1} content는 문자열이어야 합니다."
             return result
         content = item["content"].strip()
-        if not content or len(content.encode("utf-8")) > MAX_ENTRY_CONTENT_BYTES:
-            result.error = f"World 엔트리 #{i + 1} content가 비었거나 16 KiB를 초과합니다."
+        if (
+            not LORE_CONTENT_MIN_LEN <= len(content) <= LORE_CONTENT_MAX_LEN
+            or len(content.encode("utf-8")) > MAX_ENTRY_CONTENT_BYTES
+        ):
+            result.error = (
+                f"World 엔트리 #{i + 1} content는 {LORE_CONTENT_MIN_LEN}~{LORE_CONTENT_MAX_LEN}자"
+                " 및 UTF-8 16 KiB 이하여야 합니다."
+            )
             return result
 
         if not isinstance(item.get("category"), str):
@@ -946,6 +973,10 @@ def parse_world_response(
         if isinstance(raw_priority, bool) or not isinstance(raw_priority, int) or not 0 <= raw_priority <= 1000:
             result.error = f"World 엔트리 #{i + 1} priority가 유효하지 않습니다."
             return result
+
+        if normalized_title in seen_titles:
+            continue
+        seen_titles.add(normalized_title)
 
         valid_entries.append({
             "title": title,

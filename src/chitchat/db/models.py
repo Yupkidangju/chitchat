@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Text,
     UniqueConstraint,
 )
@@ -179,6 +180,10 @@ class LoreEntryRow(Base):
 
     lorebook: Mapped["LorebookRow"] = relationship(back_populates="entries")
 
+    __table_args__ = (
+        Index("ix_lore_entries_lorebook", "lorebook_id"),
+    )
+
 
 # --- 월드북 ---
 
@@ -212,6 +217,10 @@ class WorldEntryRow(Base):
     enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
     worldbook: Mapped["WorldbookRow"] = relationship(back_populates="entries")
+
+    __table_args__ = (
+        Index("ix_world_entries_worldbook", "worldbook_id"),
+    )
 
 
 # --- 채팅 프로필 ---
@@ -256,6 +265,10 @@ class ChatSessionRow(Base):
         back_populates="session", cascade="all, delete-orphan"
     )
 
+    __table_args__ = (
+        Index("ix_chat_sessions_chat_profile", "chat_profile_id"),
+    )
+
 
 class ChatMessageRow(Base):
     """채팅 메시지 테이블. spec.md §9.1 chat_messages."""
@@ -284,11 +297,10 @@ class ChatMessageRow(Base):
 # ============================================================
 
 class PersonaCardRow(Base):
-    """VibeSmith 9섹션 페르소나 카드 테이블.
+    """[DEPRECATED] 레거시 VibeSmith 9섹션 페르소나 카드 테이블.
 
-    원본 MD 문서의 메타데이터 + 전체 JSON을 저장한다.
-    persona_json에는 PersonaCard 전체가 JSON 문자열로 저장된다.
-    원본 MD 문서는 파일시스템(data/personas/)에 별도 저장된다.
+    현재 런타임은 ai_personas(AIPersonaRow.source_persona_json)를 단일 진실원으로 사용한다.
+    이 ORM 모델은 Alembic 마이그레이션 이력 및 하위 호환성을 위해서만 유지된다. (FD-12)
     """
     __tablename__ = "persona_cards"
 
@@ -395,6 +407,8 @@ class TurnResultRow(Base):
     analysis_status: Mapped[str] = mapped_column(Text, nullable=False)
     source_scene_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     applied_scene_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pre_scene_blob: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    pre_dynamic_blobs_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=_now_iso)
 
     __table_args__ = (

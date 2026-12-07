@@ -504,6 +504,7 @@ class VibeFillService:
 
         # 연쇄 생성: 청크별 LLM 호출
         all_entries: list[dict[str, Any]] = []
+        seen_titles: set[str] = set()
         prev_titles: list[str] = []
         raw_responses: list[str] = []
 
@@ -563,14 +564,19 @@ class VibeFillService:
                     raw_response="\n---\n".join(raw_responses),
                 )
 
-            # 청크 결과 파싱
+            # 청크 결과 파싱 (청크당 최대 10개, 청크 간 중복 제목 자동 병합/제거)
             chunk_result = parse_world_response(
-                full_text, allowed_categories=set(chunk_keys),
+                full_text, allowed_categories=set(chunk_keys), max_entries=10,
             )
             if chunk_result.success:
-                all_entries.extend(chunk_result.entries)
-                # 연쇄 컨텍스트: 이번 청크 제목을 다음 청크에 전달
-                prev_titles.extend(e["title"] for e in chunk_result.entries)
+                for entry in chunk_result.entries:
+                    normalized_title = str(entry["title"]).strip().casefold()
+                    if normalized_title in seen_titles:
+                        continue
+                    seen_titles.add(normalized_title)
+                    all_entries.append(entry)
+                    # 연쇄 컨텍스트: 이번 청크 제목을 다음 청크에 전달
+                    prev_titles.append(str(entry["title"]))
             else:
                 logger.warning(
                     "World Fill 청크 %d 파싱 실패: %s", chunk_idx + 1, chunk_result.error,

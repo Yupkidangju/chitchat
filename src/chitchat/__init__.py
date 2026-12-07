@@ -1,4 +1,4 @@
 # src/chitchat/__init__.py
-# [v1.1.3] Canonical 프로젝트 버전
+# [v1.3.0] Canonical 프로젝트 버전
 #
-__version__ = "1.1.3"
+__version__ = "1.3.0"

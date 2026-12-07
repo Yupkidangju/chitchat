@@ -15,9 +15,22 @@ from fastapi import APIRouter, Depends, HTTPException
 from chitchat.api.dependencies import get_profile_service, get_vibe_fill_service
 from chitchat.services.profile_service import ProfileService
 from pydantic import BaseModel, Field, field_validator, model_validator
+from chitchat.domain.profiles import (
+    LORE_CONTENT_MAX_LEN,
+    LORE_CONTENT_MIN_LEN,
+    LORE_KEY_MAX_LEN,
+    LORE_KEYS_MAX_COUNT,
+    LORE_KEYS_MIN_COUNT,
+    normalize_lore_activation_keys,
+    validate_lore_content,
+)
 from chitchat.domain.provider_contracts import ModelGenerationSettings
 from chitchat.domain.prompt_order import normalize_prompt_order
-from chitchat.domain.vibe_fill import parse_lore_response, parse_world_response
+from chitchat.domain.vibe_fill import (
+    MAX_WORLD_BATCH_ENTRIES,
+    parse_lore_response,
+    parse_world_response,
+)
 from chitchat.services.vibe_fill_service import VibeReferenceValidationError
 
 logger = logging.getLogger(__name__)
@@ -66,14 +79,21 @@ class ModelProfileResponse(BaseModel):
 
 # ChatProfile
 class ChatProfileCreateRequest(BaseModel):
-    """ChatProfile 생성/수정 요청."""
+    """ChatProfile 생성/수정 요청. (FD-09: lorebook_ids/worldbook_ids 중복 차단 및 상한 10개 통일)"""
     name: str = Field(min_length=1, max_length=80)
     model_profile_id: str
     ai_persona_ids: list[str] = Field(default_factory=list, min_length=1, max_length=5)
-    lorebook_ids: list[str] = Field(default_factory=list, max_length=5)
-    worldbook_ids: list[str] = Field(default_factory=list, max_length=5)
+    lorebook_ids: list[str] = Field(default_factory=list, max_length=10)
+    worldbook_ids: list[str] = Field(default_factory=list, max_length=10)
     prompt_order_json: str = Field(default="[]")
     system_base: str = Field(default="", max_length=16_384)
+
+    @field_validator("lorebook_ids", "worldbook_ids")
+    @classmethod
+    def validate_unique_book_ids(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("중복된 북 ID를 포함할 수 없습니다.")
+        return value
 
     @field_validator("prompt_order_json")
     @classmethod
@@ -115,19 +135,23 @@ class BookResponse(BaseModel):
 
 # LoreEntry
 class LoreEntryCreateRequest(BaseModel):
-    """LoreEntry 생성 요청."""
+    """LoreEntry 생성 요청. (FD-03 / CRIT-04: 읽기 LoreEntryData와 단일 진실원 제약 공유)"""
     title: str = Field(min_length=1, max_length=120)
-    activation_keys: list[str] = Field(default_factory=list, min_length=1, max_length=16)
-    content: str = Field(default="", max_length=16_384)
+    activation_keys: list[str] = Field(
+        default_factory=list,
+        min_length=LORE_KEYS_MIN_COUNT,
+        max_length=LORE_KEYS_MAX_COUNT,
+    )
+    content: str = Field(min_length=LORE_CONTENT_MIN_LEN, max_length=LORE_CONTENT_MAX_LEN)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True
 
     @model_validator(mode="after")
     def validate_bytes(self) -> "LoreEntryCreateRequest":
-        if len(self.content.encode("utf-8")) > 16 * 1024:
-            raise ValueError("content는 UTF-8 16 KiB를 초과할 수 없습니다.")
-        if any(not key.strip() or len(key) > 80 for key in self.activation_keys):
-            raise ValueError("activation key는 공백이 아닌 80자 이하여야 합니다.")
+        validate_lore_content(self.content)
+        self.activation_keys = normalize_lore_activation_keys(
+            self.activation_keys, max_key_len=LORE_KEY_MAX_LEN,
+        )
         return self
 
 
@@ -144,14 +168,44 @@ class LoreEntryResponse(BaseModel):
 
 # WorldEntry
 class WorldEntryCreateRequest(BaseModel):
-    """WorldEntry 생성 요청."""
+    """WorldEntry 생성 요청. (FD-03 / HIGH-11: category 연결)"""
     title: str = Field(min_length=1, max_length=120)
+    category: str = Field(default="", max_length=64)
     content: str = Field(default="", max_length=16_384)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True
 
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
     @model_validator(mode="after")
     def validate_bytes(self) -> "WorldEntryCreateRequest":
+        if len(self.content.encode("utf-8")) > 16 * 1024:
+            raise ValueError("content는 UTF-8 16 KiB를 초과할 수 없습니다.")
+        return self
+
+
+class WorldEntryUpdateRequest(BaseModel):
+    """WorldEntry 수정 요청. category 미전달 시 기존 값을 보존한다."""
+    title: str = Field(min_length=1, max_length=120)
+    category: str | None = Field(default=None, max_length=64)
+    content: str = Field(default="", max_length=16_384)
+    priority: int = Field(default=100, ge=0, le=1000)
+    enabled: bool = True
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return str(value).strip()
+
+    @model_validator(mode="after")
+    def validate_bytes(self) -> "WorldEntryUpdateRequest":
         if len(self.content.encode("utf-8")) > 16 * 1024:
             raise ValueError("content는 UTF-8 16 KiB를 초과할 수 없습니다.")
         return self
@@ -172,11 +226,12 @@ class WorldEntryResponse(BaseModel):
 # ━━━ UserPersona ━━━
 
 class UserPersonaCreateRequest(BaseModel):
-    """UserPersona 생성/수정 요청."""
+    """UserPersona 생성/수정 요청. (FD-09: enabled 노출)"""
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(default="", max_length=4_000)
     speaking_style: str = Field(default="", max_length=2_000)
     boundaries: str = Field(default="", max_length=4_000)
+    enabled: bool = True
 
     @model_validator(mode="after")
     def validate_bytes(self) -> "UserPersonaCreateRequest":
@@ -223,6 +278,7 @@ async def create_user_persona(
     row = svc.save_user_persona(
         name=body.name, description=body.description,
         speaking_style=body.speaking_style, boundaries=body.boundaries,
+        enabled=body.enabled,
     )
     return UserPersonaResponse(
         id=row.id, name=row.name, description=row.description,
@@ -241,6 +297,7 @@ async def update_user_persona(
     row = svc.save_user_persona(
         name=body.name, description=body.description,
         speaking_style=body.speaking_style, boundaries=body.boundaries,
+        enabled=body.enabled,
         existing_id=persona_id,
     )
     return UserPersonaResponse(
@@ -465,6 +522,20 @@ async def create_lorebook(
     return BookResponse(id=row.id, name=row.name, description=row.description)
 
 
+@router.put("/lorebooks/{lorebook_id}")
+async def update_lorebook(
+    lorebook_id: str, body: BookCreateRequest,
+    svc: ProfileService = Depends(get_profile_service),
+) -> BookResponse:
+    """FD-09: Lorebook 메타데이터(이름/설명)를 수정한다."""
+    if svc.get_lorebook(lorebook_id) is None:
+        raise HTTPException(status_code=404, detail="Lorebook을 찾을 수 없습니다")
+    row = svc.save_lorebook(
+        name=body.name, description=body.description, existing_id=lorebook_id,
+    )
+    return BookResponse(id=row.id, name=row.name, description=row.description)
+
+
 @router.delete("/lorebooks/{lorebook_id}")
 async def delete_lorebook(lorebook_id: str,
     svc: ProfileService = Depends(get_profile_service),
@@ -572,6 +643,20 @@ async def create_worldbook(
     return BookResponse(id=row.id, name=row.name, description=row.description)
 
 
+@router.put("/worldbooks/{worldbook_id}")
+async def update_worldbook(
+    worldbook_id: str, body: BookCreateRequest,
+    svc: ProfileService = Depends(get_profile_service),
+) -> BookResponse:
+    """FD-09: Worldbook 메타데이터(이름/설명)를 수정한다."""
+    if svc.get_worldbook(worldbook_id) is None:
+        raise HTTPException(status_code=404, detail="Worldbook을 찾을 수 없습니다")
+    row = svc.save_worldbook(
+        name=body.name, description=body.description, existing_id=worldbook_id,
+    )
+    return BookResponse(id=row.id, name=row.name, description=row.description)
+
+
 @router.delete("/worldbooks/{worldbook_id}")
 async def delete_worldbook(worldbook_id: str,
     svc: ProfileService = Depends(get_profile_service),
@@ -612,6 +697,7 @@ async def create_world_entry(
         worldbook_id=worldbook_id,
         title=body.title,
         content=body.content,
+        category=body.category,
         priority=body.priority,
         enabled=body.enabled,
     )
@@ -687,7 +773,7 @@ async def update_lore_entry(
 
 @router.put("/world-entries/{entry_id}")
 async def update_world_entry(
-    entry_id: str, body: WorldEntryCreateRequest,
+    entry_id: str, body: WorldEntryUpdateRequest,
     svc: ProfileService = Depends(get_profile_service),
 ) -> WorldEntryResponse:
     """[v1.1.0] WorldEntry를 수정한다.
@@ -702,7 +788,7 @@ async def update_world_entry(
         worldbook_id=existing.worldbook_id,
         title=body.title,
         content=body.content,
-        category=existing.category,
+        category=body.category if body.category is not None else existing.category,
         priority=body.priority,
         enabled=body.enabled,
         existing_id=entry_id,
@@ -758,7 +844,7 @@ class LoreBatchSaveRequest(BaseModel):
 
 class WorldBatchSaveRequest(BaseModel):
     request_id: str = Field(min_length=8, max_length=80)
-    entries: list[dict[str, Any]] = Field(min_length=1, max_length=10)
+    entries: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_WORLD_BATCH_ENTRIES)
 
     @model_validator(mode="after")
     def validate_entries(self) -> "WorldBatchSaveRequest":

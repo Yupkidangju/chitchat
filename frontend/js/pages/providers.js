@@ -6,6 +6,9 @@
 import { apiGet, apiPost, apiPut, apiDelete, escapeHtml, showToast } from '../api.js';
 import { activateDialog, closeDialog } from '../dialog.js';
 
+// 편집 모달에 기존 Provider 메타를 전달하기 위한 목록 캐시
+let providerById = new Map();
+
 /**
  * Provider 페이지를 렌더링한다.
  * @param {HTMLElement} container - #page-container
@@ -14,7 +17,7 @@ export async function renderProviders(container, { signal } = {}) {
   container.innerHTML = `
     <div class="card">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem;">
-        <h2 class="card-title" style="margin: 0;">🔌 공급자 관리</h2>
+        <h2 class="card-title" style="margin: 0;">공급자 관리</h2>
         <button class="btn btn-primary" id="btn-add-provider">+ 새 공급자</button>
       </div>
       <div id="provider-list" class="provider-list">
@@ -40,6 +43,11 @@ export async function renderProviders(container, { signal } = {}) {
     e.stopPropagation();
     const actionId = el.dataset.id;
     switch (el.dataset.action) {
+      case 'editProvider': {
+        const provider = providerById.get(actionId);
+        if (provider) showProviderForm(provider);
+        break;
+      }
       case 'testProvider': testProvider(actionId); break;
       case 'fetchModels': fetchModels(actionId); break;
       case 'deleteProvider': deleteProvider(actionId); break;
@@ -53,9 +61,11 @@ export async function renderProviders(container, { signal } = {}) {
  */
 async function loadProviders(signal) {
   const listEl = document.getElementById('provider-list');
+  if (!listEl) return;
   try {
     const providers = await apiGet('/providers', { signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || !listEl.isConnected) return;
+    providerById = new Map(providers.map(p => [p.id, p]));
     if (providers.length === 0) {
       listEl.innerHTML = `
         <div style="text-align: center; padding: 2rem; color: var(--text-secondary);">
@@ -72,11 +82,12 @@ async function loadProviders(signal) {
           <span class="provider-kind-badge">${getKindLabel(p.provider_kind)}</span>
           <strong>${escapeHtml(p.name)}</strong>
           <span class="provider-status">
-            ${p.enabled ? '● 활성' : '○ 비활성'}
+            ${p.enabled ? '활성' : '비활성'}
           </span>
-          ${p.has_api_key ? '<span class="key-indicator">🔑</span>' : ''}
+          ${p.has_api_key ? '<span class="badge">API Key 저장됨</span>' : ''}
         </div>
         <div class="provider-actions">
+          <button class="btn btn-sm" data-action="editProvider">편집</button>
           <button class="btn btn-sm" data-action="testProvider">테스트</button>
           <button class="btn btn-sm" data-action="fetchModels">모델 가져오기</button>
           <button class="btn btn-sm btn-danger" data-action="deleteProvider">삭제</button>
@@ -113,7 +124,7 @@ function showProviderForm(existing = null) {
         </div>
         <div class="form-group">
           <label>종류</label>
-          <select id="pf-kind" class="input">
+          <select id="pf-kind" class="input" ${existing ? 'disabled' : ''}>
             <option value="gemini" ${existing?.provider_kind === 'gemini' ? 'selected' : ''}>Google Gemini</option>
             <option value="openrouter" ${existing?.provider_kind === 'openrouter' ? 'selected' : ''}>OpenRouter</option>
             <option value="lm_studio" ${existing?.provider_kind === 'lm_studio' ? 'selected' : ''}>LM Studio</option>
@@ -139,6 +150,9 @@ function showProviderForm(existing = null) {
     </div>
   `;
   document.getElementById('pf-name').value = existing?.name || '';
+  document.getElementById('pf-kind').value = existing?.provider_kind || 'gemini';
+  const apiKeyInput = document.getElementById('pf-apikey');
+  apiKeyInput.placeholder = existing?.has_api_key ? '기존 키 유지 (변경 시에만 입력)' : 'sk-...';
   document.getElementById('pf-baseurl').value = existing?.base_url || '';
   document.getElementById('pf-timeout').value = String(existing?.timeout_seconds || 60);
   activateDialog(modal, { initialFocus: '#pf-name', label: 'Provider 편집' });
@@ -147,16 +161,18 @@ function showProviderForm(existing = null) {
     e.preventDefault();
     const body = {
       name: document.getElementById('pf-name').value,
-      provider_kind: document.getElementById('pf-kind').value,
+      provider_kind: existing ? existing.provider_kind : document.getElementById('pf-kind').value,
       api_key: document.getElementById('pf-apikey').value || null,
       base_url: document.getElementById('pf-baseurl').value || null,
-      timeout_seconds: parseInt(document.getElementById('pf-timeout').value),
+      timeout_seconds: parseInt(document.getElementById('pf-timeout').value, 10),
     };
     try {
       if (existing) {
         await apiPut(`/providers/${existing.id}`, body);
+        showToast('공급자가 수정되었습니다.', 'success');
       } else {
         await apiPost('/providers', body);
+        showToast('공급자가 생성되었습니다.', 'success');
       }
       closeProviderForm();
       await loadProviders();
@@ -182,7 +198,7 @@ async function testProvider(id) {
 async function fetchModels(id) {
   try {
     const models = await apiPost(`/providers/${id}/fetch-models`, {});
-    showToast(`✅ ${models.length}개 모델을 가져왔습니다.`, 'success');
+    showToast(`${models.length}개 모델을 가져왔습니다.`, 'success');
   } catch (err) {
     showToast(`모델 가져오기 실패: ${err.message}`, 'error', 5000);
   }

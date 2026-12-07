@@ -7,17 +7,19 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TypeVar, TYPE_CHECKING
+from typing import Any, TypeVar, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from chitchat.domain.scene import SceneState, TurnResult
     from chitchat.domain.dynamic_state import DynamicCharacterState
 
 from sqlalchemy import LargeBinary, and_, cast, delete, func, or_, select, update
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, defer, sessionmaker
 
 from chitchat.db.models import (
     AIPersonaRow,
@@ -156,18 +158,42 @@ class ModelCacheRepository(BaseRepository):
     def replace_for_provider(
         self, provider_profile_id: str, rows: list[ModelCacheRow],
     ) -> list[ModelCacheRow]:
-        """Provider cache 전체를 한 transaction으로 교체한다."""
+        """FD-09 / MED-05: Provider cache를 한 transaction으로 비파괴 업서트한다.
+
+        기존에 캐시된 언로드 모델은 삭제하지 않고, 동일 model_id만 최신 메타데이터로 갱신한다.
+        """
         if any(row.provider_profile_id != provider_profile_id for row in rows):
             raise ValueError("ModelCache provider identity가 일치하지 않습니다.")
         with self._get_session() as session:
-            session.execute(delete(ModelCacheRow).where(
-                ModelCacheRow.provider_profile_id == provider_profile_id,
-            ))
-            session.add_all(rows)
-            session.commit()
+            existing_rows = list(
+                session.execute(
+                    select(ModelCacheRow).where(
+                        ModelCacheRow.provider_profile_id == provider_profile_id,
+                    )
+                ).scalars().all()
+            )
+            existing_by_model = {item.model_id: item for item in existing_rows}
+            saved: list[ModelCacheRow] = []
             for row in rows:
-                session.refresh(row)
-            return rows
+                existing = existing_by_model.get(row.model_id)
+                if existing is not None:
+                    existing.display_name = row.display_name
+                    existing.context_window_tokens = row.context_window_tokens
+                    existing.max_output_tokens = row.max_output_tokens
+                    existing.supported_parameters_json = row.supported_parameters_json
+                    existing.supports_streaming = row.supports_streaming
+                    existing.supports_system_prompt = row.supports_system_prompt
+                    existing.supports_json_mode = row.supports_json_mode
+                    existing.raw_json = row.raw_json
+                    existing.fetched_at = row.fetched_at
+                    saved.append(existing)
+                else:
+                    session.add(row)
+                    saved.append(row)
+            session.commit()
+            for item in saved:
+                session.refresh(item)
+            return saved
 
 
 class ModelProfileRepository(BaseRepository):
@@ -613,6 +639,14 @@ class ChatMessageRepository(BaseRepository):
                 ))
             return list(reversed(previews)), has_more
 
+    def count_by_session(self, session_id: str) -> int:
+        """FD-11: 세션의 전체 메시지 수를 반환한다."""
+        with self._get_session() as session:
+            stmt = select(func.count()).select_from(ChatMessageRow).where(
+                ChatMessageRow.session_id == session_id,
+            )
+            return int(session.execute(stmt).scalar_one())
+
     def count_by_session_role(self, session_id: str, role: str) -> int:
         with self._get_session() as session:
             stmt = select(func.count()).select_from(ChatMessageRow).where(
@@ -732,18 +766,37 @@ class RepositoryRegistry:
         ):
             raise ValueError("TurnResult message/session attribution이 일치하지 않습니다.")
 
+    @staticmethod
+    def _capture_dynamic_snapshot_json(session: Session, session_id: str) -> str:
+        """세션의 모든 DynamicStateRow를 base64 JSON 스냅샷으로 직렬화한다."""
+        ds_rows = list(
+            session.execute(
+                select(DynamicStateRow).where(DynamicStateRow.session_id == session_id)
+            ).scalars().all()
+        )
+        payload = {
+            row.character_id: {
+                "blob_b64": base64.b64encode(row.state_blob).decode("ascii"),
+                "version": row.version,
+                "turn_count": row.turn_count,
+            }
+            for row in ds_rows
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
     def apply_post_turn_result(
         self,
         *,
         turn_result: TurnResult,
         next_scene_state: SceneState | None,
         dynamic_state_updates: list[DynamicCharacterState],
+        replace_existing: bool = False,
     ) -> None:
         """한 턴의 후처리 분석 결과를 하나의 DB 트랜잭션 내에서 원자적으로 적용한다.
 
         이 중 하나의 작업이라도 실패하면 전체 작업은 롤백된다. (TR-SC08 준수)
+        FD-10: 적용 직전 SceneState/DynamicState 스냅샷(pre_scene_blob, pre_dynamic_blobs_json)을 보관한다.
         """
-        import sqlalchemy as sa
         from datetime import datetime, timezone
         from chitchat.db.models import TurnResultRow, SceneStateRow, DynamicStateRow, MemoryRow
         from chitchat.services.dynamic_state_engine import DynamicStateEngine
@@ -754,13 +807,23 @@ class RepositoryRegistry:
         with session_factory() as session:
             try:
                 self._validate_turn_attribution(session, turn_result)
-                # 1. TurnResult 저장
-                # 동일한 assistant_message_id에 대해 이미 결과가 있으면 충돌 거부
+                preserved_pre_scene: bytes | None = None
+                preserved_pre_dynamic: str | None = None
+                preserved_created_at: str | None = None
+
+                # 1. TurnResult 중복 검사 (retry-analysis 시 failed/partial 교체 허용)
                 existing_tr = session.execute(
                     select(TurnResultRow).where(TurnResultRow.assistant_message_id == turn_result.assistant_message_id)
                 ).scalars().first()
                 if existing_tr is not None:
-                    raise ValueError(f"TurnResult 충돌: 이미 '{turn_result.assistant_message_id}' 에 대한 결과가 있습니다.")
+                    if not replace_existing or existing_tr.analysis_status not in {"failed", "partial"}:
+                        raise ValueError(f"TurnResult 충돌: 이미 '{turn_result.assistant_message_id}' 에 대한 결과가 있습니다.")
+                    preserved_pre_scene = existing_tr.pre_scene_blob
+                    preserved_pre_dynamic = existing_tr.pre_dynamic_blobs_json
+                    preserved_created_at = existing_tr.created_at
+                    session.delete(existing_tr)
+                    session.flush()
+
                 existing_user_result = session.execute(select(TurnResultRow).where(
                     TurnResultRow.session_id == turn_result.session_id,
                     TurnResultRow.user_message_id == turn_result.user_message_id,
@@ -768,13 +831,24 @@ class RepositoryRegistry:
                 if existing_user_result is not None:
                     raise ValueError("같은 user message에 대한 TurnResult가 이미 존재합니다.")
 
-                # DB에서 기존 scene_state 조회
+                # DB에서 기존 scene_state 조회 및 적용 전 스냅샷 캡처
                 stmt_scene = select(SceneStateRow).where(SceneStateRow.session_id == turn_result.session_id)
                 scene_row = session.execute(stmt_scene).scalars().first()
 
                 source_rev = 1
                 if scene_row is not None:
                     source_rev = scene_row.revision
+
+                pre_scene_blob = (
+                    preserved_pre_scene
+                    if preserved_pre_scene is not None
+                    else (scene_row.state_blob if scene_row is not None else None)
+                )
+                pre_dynamic_blobs_json = (
+                    preserved_pre_dynamic
+                    if preserved_pre_dynamic is not None
+                    else self._capture_dynamic_snapshot_json(session, turn_result.session_id)
+                )
 
                 # TurnResultRow 생성 및 삽입
                 tr_row = TurnResultRow(
@@ -786,7 +860,9 @@ class RepositoryRegistry:
                     analysis_status=turn_result.analysis_status,
                     source_scene_revision=source_rev,
                     applied_scene_revision=next_scene_state.revision if (next_scene_state is not None and turn_result.analysis_status == "applied") else None,
-                    created_at=datetime.now(timezone.utc).isoformat()
+                    pre_scene_blob=pre_scene_blob,
+                    pre_dynamic_blobs_json=pre_dynamic_blobs_json,
+                    created_at=preserved_created_at or datetime.now(timezone.utc).isoformat()
                 )
 
                 # 2. SceneState 업데이트 (next_scene_state가 주어지면)
@@ -851,22 +927,25 @@ class RepositoryRegistry:
                         if getattr(ds_result, "rowcount", 0) != 1:
                             raise ValueError("DynamicState version CAS 충돌")
 
-                    # MemoryRow 동기화
-                    session.execute(
-                        sa.delete(MemoryRow).where(MemoryRow.dynamic_state_id == ds_row.id)
-                    )
-
+                    # FD-11: MemoryRow 아카이브 보존 — 전체 삭제 대신 mem.id 기준 upsert로 32개 라이브 윈도우 초과 기억 영구 보존
                     for mem in ds_update.memories:
-                        mem_row = MemoryRow(
-                            id=new_id("mem_"),
-                            dynamic_state_id=ds_row.id,
-                            trigger_type=mem.trigger_type,
-                            content=mem.content,
-                            emotional_impact=mem.emotional_impact,
-                            turn_number=mem.turn_number,
-                            created_at=mem.created_at_iso
-                        )
-                        session.add(mem_row)
+                        existing_mem = session.get(MemoryRow, mem.id)
+                        if existing_mem is not None and existing_mem.dynamic_state_id == ds_row.id:
+                            existing_mem.trigger_type = mem.trigger_type
+                            existing_mem.content = mem.content
+                            existing_mem.emotional_impact = mem.emotional_impact
+                            existing_mem.turn_number = mem.turn_number
+                            existing_mem.created_at = mem.created_at_iso
+                        elif existing_mem is None:
+                            session.add(MemoryRow(
+                                id=mem.id,
+                                dynamic_state_id=ds_row.id,
+                                trigger_type=mem.trigger_type,
+                                content=mem.content,
+                                emotional_impact=mem.emotional_impact,
+                                turn_number=mem.turn_number,
+                                created_at=mem.created_at_iso,
+                            ))
 
                 session.commit()
             except Exception as e:
@@ -898,9 +977,388 @@ class RepositoryRegistry:
                 analysis_status="failed",
                 source_scene_revision=scene.revision if scene else 1,
                 applied_scene_revision=None,
+                pre_scene_blob=scene.state_blob if scene is not None else None,
+                pre_dynamic_blobs_json=self._capture_dynamic_snapshot_json(
+                    session, turn_result.session_id,
+                ),
                 created_at=datetime.now(timezone.utc).isoformat(),
             ))
             session.commit()
+
+    def rollback_messages_and_restore_snapshot(
+        self,
+        *,
+        session_id: str,
+        delete_message_ids: list[str],
+        pre_scene_blob: bytes | None,
+        pre_dynamic_blobs_json: str | None,
+    ) -> tuple[int, int, int, bool]:
+        """FD-10: 지정 메시지·턴 결과를 원자적으로 삭제하고 직전 스냅샷으로 SceneState/DynamicState/Memory를 복원한다."""
+        from chitchat.services.dynamic_state_engine import DynamicStateEngine
+        from chitchat.services.state_codec import decode_scene_state
+
+        session_factory = self.chat_sessions._session_factory
+        now_iso = datetime.now(timezone.utc).isoformat()
+        dse = DynamicStateEngine()
+
+        with session_factory() as session:
+            try:
+                deleted_tr_count = 0
+                deleted_msg_count = 0
+                if delete_message_ids:
+                    tr_rows = list(
+                        session.execute(
+                            select(TurnResultRow).where(
+                                TurnResultRow.session_id == session_id,
+                                or_(
+                                    TurnResultRow.user_message_id.in_(delete_message_ids),
+                                    TurnResultRow.assistant_message_id.in_(delete_message_ids),
+                                ),
+                            )
+                        ).scalars().all()
+                    )
+                    deleted_tr_count = len(tr_rows)
+                    for tr in tr_rows:
+                        session.delete(tr)
+                    session.flush()
+
+                    msg_rows = list(
+                        session.execute(
+                            select(ChatMessageRow).where(
+                                ChatMessageRow.session_id == session_id,
+                                ChatMessageRow.id.in_(delete_message_ids),
+                            )
+                        ).scalars().all()
+                    )
+                    deleted_msg_count = len(msg_rows)
+                    for msg in msg_rows:
+                        session.delete(msg)
+                    session.flush()
+
+                restored = False
+                # R2-H02: MemoryRow.turn_number는 세션 어시스턴트 턴 수 단위이므로 잔여 어시스턴트 수 기준으로 정리
+                restored_turn_number = int(session.execute(
+                    select(func.count()).select_from(ChatMessageRow).where(
+                        ChatMessageRow.session_id == session_id,
+                        ChatMessageRow.role == "assistant",
+                    )
+                ).scalar_one())
+
+                scene_row = session.execute(
+                    select(SceneStateRow).where(SceneStateRow.session_id == session_id)
+                ).scalars().first()
+                scene_rev = scene_row.revision if scene_row is not None else 1
+
+                if pre_scene_blob is not None and scene_row is not None:
+                    # ZSTD 1 MiB/4 MiB 폭탄 방어 및 identity 교차 검증 유지
+                    restored_scene = decode_scene_state(
+                        pre_scene_blob, expected_session_id=session_id,
+                    )
+                    scene_row.state_blob = pre_scene_blob
+                    scene_row.revision = restored_scene.revision
+                    scene_row.updated_turn = restored_scene.updated_turn
+                    scene_row.updated_at = now_iso
+                    scene_rev = restored_scene.revision
+                    restored = True
+
+                if pre_dynamic_blobs_json is not None:
+                    self._restore_dynamic_snapshot_in_session(
+                        session,
+                        session_id=session_id,
+                        pre_dynamic_blobs_json=pre_dynamic_blobs_json,
+                        restored_turn_number=restored_turn_number,
+                        now_iso=now_iso,
+                        dse=dse,
+                    )
+                    restored = True
+
+                session.commit()
+                return deleted_msg_count, deleted_tr_count, scene_rev, restored
+            except Exception:
+                session.rollback()
+                raise
+
+    @staticmethod
+    def _restore_dynamic_snapshot_in_session(
+        session: Session,
+        *,
+        session_id: str,
+        pre_dynamic_blobs_json: str,
+        restored_turn_number: int,
+        now_iso: str,
+        dse: Any,
+    ) -> None:
+        """R2-H02/R2-H03: 스냅샷 기준 DynamicState 및 MemoryRow를 세션 턴 번호 단위로 정합 복원한다."""
+        snap_map = json.loads(pre_dynamic_blobs_json)
+        if not isinstance(snap_map, dict):
+            return
+        existing_ds = {
+            row.character_id: row
+            for row in session.execute(
+                select(DynamicStateRow).where(DynamicStateRow.session_id == session_id)
+            ).scalars().all()
+        }
+        # R2-H02: 스냅샷 시점 이후 프로필 전환 등으로 생성된 캐릭터 상태/기억은 정리
+        for char_id, stale_row in list(existing_ds.items()):
+            if char_id not in snap_map:
+                session.execute(
+                    delete(MemoryRow).where(MemoryRow.dynamic_state_id == stale_row.id)
+                )
+                session.delete(stale_row)
+        session.flush()
+
+        for char_id, info in snap_map.items():
+            if not isinstance(info, dict) or not isinstance(info.get("blob_b64"), str):
+                continue
+            blob_bytes = base64.b64decode(info["blob_b64"])
+            ds_state = dse.decompress_state(
+                blob_bytes,
+                expected_character_id=char_id,
+                expected_session_id=session_id,
+            )
+            ds_row = existing_ds.get(char_id)
+            if ds_row is None:
+                ds_row = DynamicStateRow(
+                    id=new_id("state_"),
+                    character_id=char_id,
+                    session_id=session_id,
+                    state_blob=blob_bytes,
+                    version=ds_state.version,
+                    turn_count=ds_state.turn_count,
+                    updated_at=now_iso,
+                )
+                session.add(ds_row)
+                session.flush()
+            else:
+                ds_row.state_blob = blob_bytes
+                ds_row.version = ds_state.version
+                ds_row.turn_count = ds_state.turn_count
+                ds_row.updated_at = now_iso
+
+            # R2-H02: ds_state.turn_count 대신 세션 턴 번호(restored_turn_number) 기준으로 사후 기억만 삭제
+            if restored_turn_number <= 0 and not ds_state.memories:
+                session.execute(
+                    delete(MemoryRow).where(MemoryRow.dynamic_state_id == ds_row.id)
+                )
+            else:
+                session.execute(
+                    delete(MemoryRow).where(
+                        MemoryRow.dynamic_state_id == ds_row.id,
+                        MemoryRow.turn_number > restored_turn_number,
+                    )
+                )
+            for mem in ds_state.memories:
+                existing_mem = session.get(MemoryRow, mem.id)
+                if existing_mem is not None and existing_mem.dynamic_state_id == ds_row.id:
+                    existing_mem.trigger_type = mem.trigger_type
+                    existing_mem.content = mem.content
+                    existing_mem.emotional_impact = mem.emotional_impact
+                    existing_mem.turn_number = mem.turn_number
+                    existing_mem.created_at = mem.created_at_iso
+                elif existing_mem is None:
+                    session.add(MemoryRow(
+                        id=mem.id,
+                        dynamic_state_id=ds_row.id,
+                        trigger_type=mem.trigger_type,
+                        content=mem.content,
+                        emotional_impact=mem.emotional_impact,
+                        turn_number=mem.turn_number,
+                        created_at=mem.created_at_iso,
+                    ))
+
+    def restore_dynamic_snapshot(
+        self,
+        *,
+        session_id: str,
+        pre_dynamic_blobs_json: str,
+        restored_turn_number: int,
+    ) -> None:
+        """R2-H03: partial 턴 재분석 전 pre_dynamic_blobs_json과 기억을 원자적으로 선복원한다."""
+        from chitchat.services.dynamic_state_engine import DynamicStateEngine
+
+        session_factory = self.chat_sessions._session_factory
+        now_iso = datetime.now(timezone.utc).isoformat()
+        dse = DynamicStateEngine()
+        with session_factory() as session:
+            try:
+                self._restore_dynamic_snapshot_in_session(
+                    session,
+                    session_id=session_id,
+                    pre_dynamic_blobs_json=pre_dynamic_blobs_json,
+                    restored_turn_number=restored_turn_number,
+                    now_iso=now_iso,
+                    dse=dse,
+                )
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+
+    def reset_session_states_tx(
+        self,
+        *,
+        session_id: str,
+        reset_scene: bool,
+        active_persona_ids: list[str],
+        reset_dynamic: bool,
+        initial_dynamic_states: list[DynamicCharacterState],
+    ) -> tuple[int, list[str]]:
+        """R2-H01: 단일 트랜잭션에서 SceneState/DynamicState 및 모든 연결 MemoryRow·과거 캐릭터 상태를 초기화한다."""
+        from chitchat.domain.scene import SceneState
+        from chitchat.services.dynamic_state_engine import DynamicStateEngine
+        from chitchat.services.state_codec import encode_scene_state
+
+        session_factory = self.chat_sessions._session_factory
+        now_iso = datetime.now(timezone.utc).isoformat()
+        dse = DynamicStateEngine()
+
+        with session_factory() as session:
+            try:
+                scene_row = session.execute(
+                    select(SceneStateRow).where(SceneStateRow.session_id == session_id)
+                ).scalars().first()
+                scene_rev = scene_row.revision if scene_row is not None else 1
+
+                if reset_scene and scene_row is not None:
+                    next_rev = scene_row.revision + 1
+                    fresh_scene = SceneState(
+                        session_id=session_id,
+                        present_character_ids=active_persona_ids,
+                        revision=next_rev,
+                        updated_turn=0,
+                        updated_at_iso=now_iso,
+                    )
+                    scene_row.state_blob = encode_scene_state(fresh_scene)
+                    scene_row.revision = next_rev
+                    scene_row.updated_turn = 0
+                    scene_row.updated_at = now_iso
+                    scene_rev = next_rev
+
+                reset_char_ids: list[str] = []
+                if reset_dynamic:
+                    all_ds_rows = list(session.execute(
+                        select(DynamicStateRow).where(DynamicStateRow.session_id == session_id)
+                    ).scalars().all())
+                    all_ds_ids = [r.id for r in all_ds_rows]
+                    if all_ds_ids:
+                        # R2-H01: 과거·현재 모든 캐릭터의 아카이브 기억(MemoryRow)을 일괄 삭제
+                        session.execute(
+                            delete(MemoryRow).where(MemoryRow.dynamic_state_id.in_(all_ds_ids))
+                        )
+                    ds_by_char = {r.character_id: r for r in all_ds_rows}
+                    active_set = set(active_persona_ids)
+                    # 현재 프로필 밖 과거/비활성 캐릭터 상태 제거
+                    for char_id, stale_row in list(ds_by_char.items()):
+                        if char_id not in active_set:
+                            session.delete(stale_row)
+                    session.flush()
+
+                    for fresh_state in initial_dynamic_states:
+                        pid = fresh_state.character_id
+                        existing_ds = ds_by_char.get(pid)
+                        if existing_ds is not None:
+                            fresh_state.version = existing_ds.version + 1
+                            existing_ds.state_blob = dse.compress_state(fresh_state)
+                            existing_ds.version = fresh_state.version
+                            existing_ds.turn_count = 0
+                            existing_ds.updated_at = now_iso
+                        else:
+                            session.add(DynamicStateRow(
+                                id=new_id("state_"),
+                                character_id=pid,
+                                session_id=session_id,
+                                state_blob=dse.compress_state(fresh_state),
+                                version=1,
+                                turn_count=0,
+                                updated_at=now_iso,
+                            ))
+                        reset_char_ids.append(pid)
+
+                session.commit()
+                return scene_rev, reset_char_ids
+            except Exception:
+                session.rollback()
+                raise
+
+    def cas_update_scene_state(
+        self,
+        *,
+        session_id: str,
+        expected_revision: int,
+        next_scene: SceneState,
+    ) -> bool:
+        """R2-M05: SQL WHERE revision == expected_revision 기반 원자적 SceneState 수동 갱신."""
+        from chitchat.services.state_codec import encode_scene_state
+
+        session_factory = self.chat_sessions._session_factory
+        with session_factory() as session:
+            result = session.execute(
+                update(SceneStateRow)
+                .where(
+                    SceneStateRow.session_id == session_id,
+                    SceneStateRow.revision == expected_revision,
+                )
+                .values(
+                    state_blob=encode_scene_state(next_scene),
+                    revision=next_scene.revision,
+                    updated_at=next_scene.updated_at_iso,
+                )
+            )
+            session.commit()
+            return getattr(result, "rowcount", 0) == 1
+
+    def cas_update_dynamic_state(
+        self,
+        *,
+        character_id: str,
+        session_id: str,
+        expected_version: int,
+        next_state: DynamicCharacterState,
+    ) -> bool:
+        """R2-M05: SQL WHERE version == expected_version 기반 원자적 DynamicState 수동 갱신."""
+        from chitchat.services.dynamic_state_engine import DynamicStateEngine
+
+        session_factory = self.chat_sessions._session_factory
+        blob = DynamicStateEngine().compress_state(next_state)
+        with session_factory() as session:
+            result = session.execute(
+                update(DynamicStateRow)
+                .where(
+                    DynamicStateRow.character_id == character_id,
+                    DynamicStateRow.session_id == session_id,
+                    DynamicStateRow.version == expected_version,
+                )
+                .values(
+                    state_blob=blob,
+                    version=next_state.version,
+                    updated_at=next_state.updated_at_iso,
+                )
+            )
+            session.commit()
+            return getattr(result, "rowcount", 0) == 1
+
+    def delete_provider_atomic(self, provider_id: str) -> bool:
+        """R2-M05: ModelProfile 참조 재검사 + ModelCache + ProviderProfile 삭제를 단일 DB 트랜잭션으로 수행한다."""
+        session_factory = self.providers._session_factory
+        with session_factory() as session:
+            try:
+                provider = session.get(ProviderProfileRow, provider_id)
+                if provider is None:
+                    return False
+                refs = list(session.execute(
+                    select(ModelProfileRow.name).where(ModelProfileRow.provider_profile_id == provider_id)
+                ).scalars().all())
+                if refs:
+                    raise ValueError(f"Provider가 {len(refs)}개 모델 프로필에서 사용 중: {', '.join(refs[:3])}")
+                session.execute(
+                    delete(ModelCacheRow).where(ModelCacheRow.provider_profile_id == provider_id)
+                )
+                session.delete(provider)
+                session.commit()
+                return True
+            except Exception:
+                session.rollback()
+                raise
 
 
 
@@ -944,6 +1402,22 @@ class DynamicStateRepository:
                 DynamicStateRow.session_id == session_id,
             )
             return session.execute(stmt).scalars().first()
+
+    def get_by_character(self, character_id: str) -> list[DynamicStateRow]:
+        """FD-09: 특정 캐릭터를 참조하는 모든 DynamicStateRow를 반환한다."""
+        with self._get_session() as session:
+            stmt = select(DynamicStateRow).where(DynamicStateRow.character_id == character_id)
+            return list(session.execute(stmt).scalars().all())
+
+    def get_memories_for_dynamic_state(self, dynamic_state_id: str) -> list[MemoryRow]:
+        """FD-11: 아카이브를 포함한 동적 상태의 모든 MemoryRow를 시간순으로 반환한다."""
+        with self._get_session() as session:
+            stmt = (
+                select(MemoryRow)
+                .where(MemoryRow.dynamic_state_id == dynamic_state_id)
+                .order_by(MemoryRow.turn_number, MemoryRow.created_at, MemoryRow.id)
+            )
+            return list(session.execute(stmt).scalars().all())
 
     def upsert(self, row: DynamicStateRow) -> DynamicStateRow:
         """동적 상태를 삽입하거나 업데이트한다."""
@@ -1001,15 +1475,52 @@ class TurnResultRepository(BaseRepository):
             return session.execute(stmt).scalars().first()
 
     def get_by_session_id(self, session_id: str) -> list[TurnResultRow]:
-        """세션 ID로 모든 턴 결과를 조회한다."""
+        """세션 ID로 모든 턴 결과를 결정적 순서(created_at, id)로 조회한다."""
         with self._get_session() as session:
-            stmt = select(TurnResultRow).where(TurnResultRow.session_id == session_id).order_by(TurnResultRow.created_at)
+            stmt = (
+                select(TurnResultRow)
+                .where(TurnResultRow.session_id == session_id)
+                .order_by(TurnResultRow.created_at, TurnResultRow.id)
+            )
             return list(session.execute(stmt).scalars().all())
 
-    def upsert(self, row: TurnResultRow) -> TurnResultRow:
-        """턴 결과를 삽입하거나 업데이트한다."""
+    def get_summaries_by_session_id(self, session_id: str) -> list[TurnResultRow]:
+        """R2-M02: 스냅샷 대용량 blob을 제외한 경량 TurnResult 목록을 결정적 순서로 조회한다."""
         with self._get_session() as session:
-            row.created_at = datetime.now(timezone.utc).isoformat()
+            stmt = (
+                select(TurnResultRow)
+                .options(
+                    defer(TurnResultRow.pre_scene_blob),
+                    defer(TurnResultRow.pre_dynamic_blobs_json),
+                )
+                .where(TurnResultRow.session_id == session_id)
+                .order_by(TurnResultRow.created_at, TurnResultRow.id)
+            )
+            return list(session.execute(stmt).scalars().all())
+
+    def get_latest_by_session_id(self, session_id: str) -> TurnResultRow | None:
+        """R2-M02: 스냅샷 대용량 blob을 제외한 세션의 가장 최근 TurnResult 1건만 조회한다."""
+        with self._get_session() as session:
+            stmt = (
+                select(TurnResultRow)
+                .options(
+                    defer(TurnResultRow.pre_scene_blob),
+                    defer(TurnResultRow.pre_dynamic_blobs_json),
+                )
+                .where(TurnResultRow.session_id == session_id)
+                .order_by(TurnResultRow.created_at.desc(), TurnResultRow.id.desc())
+                .limit(1)
+            )
+            return session.execute(stmt).scalars().first()
+
+    def upsert(self, row: TurnResultRow) -> TurnResultRow:
+        """턴 결과를 삽입하거나 업데이트한다. (FD-09: 기존 created_at 보존)"""
+        with self._get_session() as session:
+            existing = session.get(TurnResultRow, row.id)
+            if existing is not None:
+                row.created_at = existing.created_at
+            elif not row.created_at:
+                row.created_at = datetime.now(timezone.utc).isoformat()
             merged = session.merge(row)
             session.commit()
             session.refresh(merged)

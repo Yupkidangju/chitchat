@@ -1181,3 +1181,214 @@ primary GET cancellation은 정상화됐지만 route signal을 mutation fetch에
 - destination nav/DOM/focus는 mutation completion의 영향을 받지 않는다.
 - Turn 2~7 sealed evidence와 Verified FIN 판정은 보존한다.
 - coder 단계는 HOLD를 유지하고 다음 numbered independent audit만 판정을 갱신한다.
+
+---
+
+## DD-41: 어시스턴트 응답 보존, WS 취소 경계·단계 분리, `LoreEntry`/`WorldEntry` 단일 진실원 스키마 (FD-01, FD-02, FD-03)
+
+### 상태
+
+Accepted — Phase 0~1 구현 기준 (`spec.md §19.4.1 ~ §19.4.2`).
+
+### 배경
+
+2026-12-07 동적 월드 전수 감사(`docs/remediation/dynamic_world_audit_report.md`)에서 370개 기존 테스트가 모두 통과함에도 실전 플레이가 1턴차에 붕괴하는 치명 결함이 확인되었다:
+1. `ChatService.save_assistant_message()`가 `prompt_snapshot.messages` 순회 중 파라미터 `content`를 섀도잉하여 모든 AI 응답 원문이 DB에서 사용자 입력으로 덮어쓰임(`CRIT-01`).
+2. `_stream_ai_response()`가 취소/예외 시 `sender_task`만 취소하고 `producer_task`를 취소·대기하지 않아 백그라운드 DB 변이가 계속되고, 스트리밍 완료와 30초 후처리 구간의 UI 경계가 불명확함(`CRIT-03`, `HIGH-12`).
+3. `LoreEntry` 쓰기(0~16,384자, 중복 키 허용)와 읽기(`min_length=1, max_length=6000`, 중복 금지) 스키마가 불일치해 비활성·손상 행 1건으로 세션 전체가 크래시하며(`CRIT-04`), Worldbook VibeFill 기본 4청크(최대 40개) 결과가 승인 API `max_length=10`에서 무조건 422 실패함(`CRIT-05`).
+
+### 결정
+
+1. `save_assistant_message()`의 스냅샷 루프 변수명을 `msg_content`로 격리하고, 비어 있지 않은 Mock 스트림 + `prompt_snapshot != None` 다중 턴 E2E를 필수 회귀 게이트로 고정한다.
+2. `_stream_ai_response()`의 취소/예외 경로에서 `producer_task.cancel()` 및 `await asyncio.gather(producer_task, return_exceptions=True)`를 강제한다. 스트리밍 완료 직후 `{"type": "analyzing", "message_id": ...}` 이벤트를 분리 송신하여 응답 커밋 완료 후 Stop 클릭이 완성된 AI 응답을 화면에서 훼손하지 않도록 경계를 분리하고, 30초 `ping/pong` keepalive와 120초 무응답 안전 종료를 적용한다.
+3. `LoreEntry` 쓰기·읽기는 공통 상수(`LORE_CONTENT_MIN_LEN = 1`, `LORE_CONTENT_MAX_LEN = 6000`, UTF-8 16 KiB 상한)와 `casefold()` 순서 보존 중복 제거를 단일 진실원으로 사용한다. `PromptService.build_prompt()`는 `enabled=True` 엔트리만 역직렬화하고 행 단위 손상 데이터는 경고 로깅 후 건너뛴다.
+4. `WorldBatchSaveRequest`와 `parse_world_response()`의 상한을 `max_length = 40`(4청크 × 10개)으로 상향하고 청크 간 중복 제목을 자동 병합/제거하며, 프론트엔드 승인 모달에 개별 선택 체크박스와 전체 내용 펼침 미리보기를 제공한다. `WorldEntry.category`는 API·도메인·UI 전 계층에 연결한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| `LoreEntryData` 읽기 상한만 16,384자로 완화 | 쓰기/읽기 경계가 여전히 이원화되고, 기존 DB의 빈 문자열(`""`)·중복 키 행이 계속 세션 크래시를 유발함. |
+| Worldbook VibeFill 청크 수를 1청크(10개 이하)로 축소 | DD-14에서 10개 카테고리 출력 토큰 오버플로를 막기 위해 4청크 연쇄를 채택한 근본 취지를 훼손함. |
+| 취소 시 `producer_task` 완료를 기다리지 않고 백그라운드 방치 | 취소 직후 후속 턴과 DB 상태 변이 경합 및 `QueueFull` 연쇄 오류가 재발함. |
+
+### 결과
+
+- Phase 0 완료 시 1턴차 AI 응답 손실, 취소 후 좀비 DB 변이, 로어북 세션 크래시, 월드북 4청크 422 실패가 구조적으로 제거된다.
+- 기존 `save_lore_entries_batch`/`save_world_entries_batch`의 `sha256(request_id:index)` 멱등성과 bounded 256 KiB JSON 상한은 그대로 유지된다.
+
+---
+
+## DD-42: `PostTurnAnalyzer` 근거 검증 재설계, `SceneState` FIFO 퇴거 및 한국어 친화 2단계 컨텍스트 예산 (FD-04, FD-05, FD-06)
+
+### 상태
+
+Accepted — Phase 1 구현 기준 (`spec.md §19.4.2`, DD-38의 verbatim 해소/요약 및 영어 11단어 flag 화이트리스트를 명시적으로 대체).
+
+### 배경
+
+Turn 5~6 보안 보강(DD-38)에서 도입된 모든 연산에 대한 verbatim exact-span 강제, 영어 11단어 `_FLAG_TOKEN_ALIASES`, 한국어 오탐 `_NON_COMMITMENT_PATTERN`, `scene_patch: null` 자동 승격 함정이 실제 한국어 자연 RP에서 `SceneState` 갱신·해소·요약을 구조적으로 동결시켰다(`CRIT-02`). 또한 `dynamic_state_text`가 `ai_persona`의 두 번째 블록으로 묶여 예산 부족 시 무음 탈락하고(`CRIT-07`), `(len+3)//4` 토큰 추정이 한국어 8K 모델에서 3~10배 과소추정되어 컨텍스트 초과 실패를 유발했다(`HIGH-01`).
+
+### 결정
+
+1. **연산별 차등 근거 검증**:
+   - 추가 연산(`event_add`, `fact_add`, `hook_add`, `location_set`, `time_set`)은 핵심 어근/키워드 앵커 1개 이상 일치 또는 구조화 출력 검증 + 프롬프트 인젝션 차단을 적용한다.
+   - 해소/제거 연산(`event_resolve`, `fact_remove`, `hook_resolve`)은 새 대사 verbatim 요구를 폐지하고 현재 `SceneState` 존재 여부(정규화 매칭) + 짧은 해소 근거만 확인한다.
+   - `summary_set`은 1~300자 합성 요약을 허용하고, `scene_flags`는 `FLAG_KEY_PATTERN` + `bool|str|int` 타입 검증만 적용한다.
+   - `scene_patch: null` 자동 승격 코드를 제거하고, `scene_patch` 실패 시 `character_updates`는 정상 커밋하는 `analysis_status = "partial"` 격리를 도입한다.
+   - `_NON_COMMITMENT_PATTERN`의 한국어 부정/조건 패턴을 단어·어절 경계로 정밀화해 `"안으로 들어간다"`, `"안녕하세요"`, `"정면"`, `"피아니스트"` 오탐을 0으로 만든다.
+2. **`SceneState` 시간순 보존 + FIFO 퇴거**: 알파벳 `sorted()`를 제거하고 `active_events`/`active_facts`/`unresolved_hooks` 32개·`scene_flags` 64개 도달 시 가장 오래된 항목부터 FIFO 퇴거한다.
+3. **2단계 컨텍스트 예산 + 한국어 토큰 추정**:
+   - `estimate_tokens()`를 `ceil(ascii * 0.25 + non_ascii * 1.5)` + 메시지당 `4`토큰 프레이밍 오버헤드로 전환하고, Provider 400 컨텍스트 초과 시 히스토리/로어북 50% 축소 1회 자동 재시도를 추가한다.
+   - `dynamic_state`를 `ai_persona`에서 독립 분리하여 1단계 필수·연속성 선할당(`system_base`+`current_input` → `scene_state` → `dynamic_state`)에 배치한다.
+   - `PromptOrder`의 `chat_history` 뒤 배치 블록을 후행 컨텍스트 슬롯으로 반영하고, 연속 동일 역할 병합 및 선행 `assistant` 절단으로 역할 교대를 정규화한다.
+4. **오류 계약 정규화**: `app.py`에 `ValueError`→422, `LookupError`/`KeyError`→404, `IntegrityError`→409 매핑과 `validation_error_handler`의 `field` 경로 + 안전한 한국어 사유 반환을 고정한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| 모든 연산에 verbatim exact-span 유지 | 과거 저장된 문구와 현재 턴 대사가 글자 단위로 일치할 수 없는 해소/요약 연산이 구조적으로 불가능해짐(Catch-22). |
+| `tiktoken`/SentencePiece 토크나이저 바이너리 번들 도입 | Gemini·OpenRouter·LM Studio 모델별 토크나이저가 제각각이며 PyInstaller 번들 크기와 오프라인 자산 의존성이 급증함. 가중 추정 + 400 축소 재시도 조합이 경량·범용적임. |
+| `SceneState` 32/64 상한 초과 시 신규 추가 거부 | 장기 RP 35턴 이상에서 장면 상태가 영구 동결됨. FIFO 퇴거가 bounded 크기와 장기 진화를 동시에 만족함. |
+
+### 결과
+
+- 한국어 35턴+ 멀티캐릭터 RP에서 `SceneState` 추가→갱신→해소→퇴거가 중단 없이 동작하며, 8K 로컬 모델에서도 한국어 컨텍스트 초과와 `dynamic_state` 무음 탈락이 해소된다.
+- 기존 `no_change`/`failed` 시 전체 상태 불변과 단일 트랜잭션 CAS는 그대로 유지되며, `partial` 상태가 `scene_patch` 실패로부터 `character_updates`를 보호한다.
+
+---
+
+## DD-43: Alembic 실DB `ON DELETE CASCADE` 복구, WAL 안전 백업 및 턴 스냅샷 기반 되감기·재생성·수동 개입 (FD-08, FD-09, FD-10)
+
+### 상태
+
+Accepted — Phase 2 구현 기준 (`spec.md §19.4.3`, DD-31의 조회 전용/롤백 불가 제약을 명시적으로 대체).
+
+### 배경
+
+1. ORM 모델(`models.py`)에는 `ON DELETE CASCADE`가 선언되어 있었으나 실제 Alembic 마이그레이션 DDL(`792a1c255924`, `a1c6a13881f4`)에서는 `chat_messages.session_id`와 `turn_results.*_message_id`가 `NO ACTION`으로 생성되어 실DB 드리프트가 존재했다(`HIGH-09`). 또한 WAL 모드 백업/복원 시 `wal_checkpoint`와 `-wal`/`-shm` 사이드카 미처리 위험이 있었다(`HIGH-11`).
+2. `ChatProfile` 수정/`AIPersona` 비활성화 시 활성 세션 상태 정합성이 깨졌고(`HIGH-08`), 플레이어가 오작동한 턴을 되감기·재생성·후처리 재시도하거나 장면/캐릭터 상태를 수동 교정할 수단이 전무했다(`HIGH-07`).
+
+### 결정
+
+1. 신규 Alembic 마이그레이션에서 `batch_alter_table`로 실제 SQLite 테이블에 `ON DELETE CASCADE`와 누락 FK 인덱스를 반영하고, `migrations.py` 백업 전 `PRAGMA wal_checkpoint(TRUNCATE)` 및 복원 시 `-wal`/`-shm` 정리를 강제한다. 검증 게이트는 반드시 `alembic upgrade head` 실DB에서 `sqlite_master` DDL과 `PRAGMA foreign_key_check`를 확인한다.
+2. 각 턴 후처리 적용 직전 상태(`pre_scene_blob`, `pre_dynamic_blobs_json`, ZSTD 압축)를 스냅샷으로 보존하고, `rewind`, `regenerate`, `retry-analysis`, `PUT scene-state`, `PUT dynamic-state`, `state/reset`, `PATCH profile` 7개 플레이어 제어 엔드포인트를 `TurnCoordinator` 세션 락 + 낙관적 CAS 기반으로 제공한다.
+3. 앱 기동 시 `status="streaming"` 고착 세션을 `"stopped"`로 복구하고, `delete_ai_persona()`에서 `dynamic_states` 참조 시 409로 차단하며, `PUT /api/lorebooks/{id}`·`PUT /api/worldbooks/{id}` 및 `created_at` 보존을 완성한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| `TurnResult`의 `scene_patch` 역연산(inverse patch)으로 롤백 구현 | FIFO 퇴거, 다중 캐릭터 기억 변경, `partial`/`failed` 턴이 섞이면 역연산으로 원상태를 결정적으로 복원할 수 없음. ZSTD 직전 스냅샷이 결정적이고 안전함. |
+| ORM `delete_graph()` 우회에만 의존하고 Alembic DDL 방치 | 개별 메시지 삭제·되감기(`rewind`)와 SQLite FK 검증 시 `IntegrityError`가 발생하며 실DB 스키마 신뢰성이 붕괴함. |
+| 수동 상태 편집을 계속 금지(DD-31 유지) | LLM 분석 오류가 발생해도 플레이어가 세션을 복구할 수 없어 장기 RP 플레이 가능성이 심각하게 저하됨. |
+
+### 결과
+
+- 신규 DB와 `a1c6a13881f4` 레거시 DB 모두 `alembic upgrade head` 후 실DB FK CASCADE 무결성이 일치한다.
+- 플레이어는 오작동한 턴을 원자적으로 되감기·재생성·재분석하거나 장면/관계 상태를 수동 교정·초기화하고 중도에 프로필을 전환할 수 있다.
+
+---
+
+## DD-44: VibeSmith 심리 루프 완성, `memories` 연관 기억 검색 저장소 승격 및 장기 세션 연속성 (FD-11, FD-12)
+
+### 상태
+
+Accepted — Phase 3 구현 기준 (`spec.md §19.4.4`).
+
+### 배경
+
+`memories` 테이블은 매 턴 전체 삭제 후 재삽입되는 100% 쓰기 전용 그림자 테이블이었고, 프롬프트에는 최근 5개 기억만 노출되어 6~32번 및 장기 아카이브 기억이 완전히 소실되었다(`HIGH-03`). 또한 `PostTurnAnalyzer`에 캐릭터 심리 모델과 다중 캐릭터 이름 매핑이 빠져 있고 `topic_comfort`/`active_defense_strategy` 쓰기 경로가 부재했으며(`HIGH-02`), 64메시지 하드캡과 관계 수치 10~15턴 포화가 장기 RP 몰입을 훼손했다(`MED-02`).
+
+### 결정
+
+1. `PostTurnAnalyzer`에 활성 캐릭터 전체 `id ↔ name` 매핑과 압축 심리 정책(`core_dynamic`, `social_model.trust_builders/breakers/fears`, `emotional_dynamics`, `memory_policy`)을 주입하고, `topic_comfort` 델타 및 `active_defense_strategy` 갱신을 연결한다.
+2. `memories` 테이블을 **실제 연관 기억 검색 저장소**로 승격한다: `mem.id` 유지 upsert로 전환하고 32개 라이브 윈도우 초과분도 아카이브 보존하며, 현재 입력/`SceneState` 키워드 일치도 + `emotional_impact` + 최신성 가중 점수로 상위 5~8개를 검색해 프롬프트에 주입한다.
+3. 64메시지 초과 시 `SceneState.rolling_digest` 롤링 요약을 유지하고, 관계 수치 80+ 구간 상승폭 50% 감쇠, 감정 `default_baseline` 완만한 회귀, 직전 `TurnResult`의 `player_commitments`/`npc_actions` 연속성 블록 주입을 구현한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| 외부 임베딩 API 또는 로컬 벡터 DB(Chroma/FAISS) 도입 | 비목표(로컬 경량 SQLite 단일 파일) 위반, 외부 API 비용·오프라인 실패·PyInstaller 용량 급증 유발. |
+| 32개 초과 기억을 계속 영구 삭제하고 최근 5개만 주입 | 20턴만 넘겨도 초기 핵심 서사 기억을 캐릭터가 완전히 망각함. |
+
+### 결과
+
+- 외부 의존성 추가 없이 SQLite만으로 장기 연관 기억 회상과 VibeSmith 심리/방어전략/주제 편안함 진화가 닫힌 루프로 동작한다.
+
+---
+
+## DD-45: 채팅 중심 3-존 워크스페이스, 클릭 오픈 `#settings-panel` 및 미니멀리즘 블랙&화이트 테마 (FD-07, FD-13)
+
+### 상태
+
+Accepted — Phase 0(데드락·레이스 해소) 및 Phase 4(UI 리팩토링) 구현 기준 (`spec.md §19.4.5`, `designs.md §21`; DD-08 네오-브루탈 외곽선/컬러 및 DD-15 상시 10-메뉴 좌측 사이드바를 명시적으로 대체).
+
+### 배경
+
+기존 UI는 10개 관리 메뉴가 상시 240px 좌측 사이드바를 점유하여 핵심 채팅 경험이 압박받았고, 다른 관리 탭으로 이동할 때마다 `navigateTo()`가 `disconnectWebSocket()`을 호출해 활성 세션과 실시간 연결이 끊겼다. 또한 `variables.css`의 네이비/핫핑크 팔레트와 미정의 CSS 변수 6종(`--accent`, `--danger`, `--success`, `--bg-sidebar`, `--surface-elevated`, `--font-mono`), 미연결 `--font-size-base`, 이모지 남발, 편집/삭제 버튼 누락 데드락(`CRIT-06`)이 실사용 품질을 크게 떨어뜨렸다.
+
+### 결정
+
+1. **채팅 중심(Chat-First) 3-존 워크스페이스**: 앱 진입 시 `100vh` 전체가 채팅 워크스페이스(좌측 `240px` 접이식 세션 레일 + 중앙 `1fr` 최대 본문 폭 `760px` 채팅 스테이지 + 우측 `320px` 접이식 동적 월드 정보 패널)로 동작한다.
+2. **클릭 오픈 설정/관리 패널 (`#settings-panel`)**: 기존 9개 관리 화면(`chat-profiles`, `personas`, `user-personas`, `lorebooks`, `worldbooks`, `prompt-order`, `providers`, `models`, `settings`)을 `role="dialog" aria-modal="true"` 오버레이 패널로 통합한다(`Ctrl+,` 단축키, `Esc` 닫기, `dialog.js` 포커스 트랩/복원, `<1024px` 풀스크린 시트). 기존 `data-page` 식별자와 Turn 6~7의 primary GET `AbortController`·durable mutation 계약을 그대로 보존한다.
+3. **세션/WS 무중단 유지**: `#settings-panel`을 열고 탭을 전환·저장·닫기하더라도 배경의 활성 세션, WebSocket 연결, 메시지 스크롤 상태는 끊기지 않으며, 패널 닫기 시 변경된 프로필·테마·폰트 크기만 비파괴 반영한다.
+4. **Monochrome Editorial B&W 라이트(기본)/다크 이중 테마**: 네이비·핫핑크·2px 네오-브루탈 보더·UI 크롬 이모지를 제거하고 1px 보더, 무채색(Zinc/Pure White/Pure Black) 팔레트, 단색 1.5px stroke 인라인 SVG 아이콘, 시맨틱 상태색(`--danger`, `--success`) 최소 사용, `--font-size-base`(`13px`/`15px`/`17px`) 실연결을 동결한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| 기존 상시 10-메뉴 사이드바 유지 + 색상만 변경 | 관리 메뉴가 채팅 공간을 상시 점유하고, 설정 확인 시 매번 채팅 화면 이탈 및 WS 단절이 반복됨. |
+| 설정 화면을 별도 브라우저 탭/새 창으로 분리 | 로컬 SPA 상태 동기화(`store.js`), 포커스 관리, 프로필 변경 즉시 반영이 복잡해지고 브라우저 팝업 차단에 취약함. |
+| React/Tailwind 전면 재작성 | DD-15의 Vanilla ES6 SPA 동결을 위반하며 빌드 툴체인 추가와 기존 검증 인프라(`verify_spa_*.mjs`) 전면 폐기 비용이 과도함. |
+
+### 결과
+
+- 채팅에 집중하는 미니멀리즘 에디토리얼 UI와 무중단 설정 관리 경험을 Vanilla ES6 모듈 및 기존 API 계약 그대로 달성한다.
+- 모든 미정의 CSS 변수 6종과 `--font-size-base`가 정리되며, Phase 0~3의 모든 동적 월드/편집/삭제/되감기/수동 상태 편집 기능이 3-존 워크스페이스와 `#settings-panel`에 일관되게 통합된다.
+
+---
+
+## DD-46: Round 2 Audit Polish Pass — 스냅샷·기억·재분석 무결성, Post-History 사용자 프리픽스 및 접근성·대비 마감 (`R2-H01`~`R2-H11`, `R2-M01`~`R2-M09`)
+
+### 상태
+
+Accepted — Round 2 독립 감사(`docs/remediation/dynamic_world_round2_audit_report.md`, CONDITIONAL PASS) 이후 마감 패스 구현 기준 (`spec.md §19.4`, `designs.md §21`).
+
+### 배경
+
+Round 2 독립 감사에서 Round 1 Critical 8건은 근본 해소(Critical 0건)되었으나, Phase 2~4에서 신규 도입된 `FD-10`×`FD-11` 교차 무결성 결함 3건(`R2-H01`~`H03`), `PostTurnAnalyzer` 근거 검증 우회(`R2-H04`), Post-History 중간 `role="system"` 3사 비호환(`R2-H05`), OpenRouter HTTP 400 컨텍스트 초과 재시도 불발(`R2-H06`), 실시간 채팅 복구·캐시·모달 포커스 트랩·Dark Mode 대비 결함(`R2-H07`~`H11`) 등 확정 High 11건과 Medium 9건이 식별되었다.
+
+### 결정
+
+1. **스냅샷·기억·재분석 원자 무결성 (`R2-H01`, `R2-H02`, `R2-H03`, `R2-M04`, `R2-M05`)**:
+   - `reset_session_state(scope="dynamic"|"all")`는 단일 DB 트랜잭션 안에서 해당 세션의 모든 `DynamicStateRow`에 연결된 `MemoryRow`를 일괄 삭제하고 비활성·과거 프로필 캐릭터 상태를 일관 정리한다.
+   - `rollback_messages_and_restore_snapshot()`은 캐릭터별 `turn_count`가 아닌 롤백 기준 **세션 어시스턴트 턴 번호(`restored_turn_number`)**를 사용해 `MemoryRow.turn_number > restored_turn_number`만 삭제하고, 스냅샷에 존재하지 않는 사후 추가 `DynamicStateRow`/`MemoryRow`를 정리한다. `PromptService`의 최신성 점수 `current_turn`도 세션 어시스턴트 턴 수로 통일한다.
+   - `retry_turn_analysis()`는 최신 어시스턴트 턴만 허용(과거 턴은 HTTP 422 되감기 안내)하며, `partial` 턴 재분석 전 `pre_dynamic_blobs_json`(+ `memories`)을 선복원해 이중 누적을 차단한다.
+   - 모든 FD-10 REST 변경은 `_session_locks` 대기 전 즉시 스트리밍/락 점유 여부를 검사해 HTTP 409를 반환하며, `assistant` 대상 `rewind(include_target=True)`는 쌍 `user` 메시지도 함께 삭제한다. 수동 상태 편집은 SQL CAS, `present_character_ids` 실존 검증, `topic_comfort` 32개 상한, `rolling_digest` PUT 노출을 강제한다.
+2. **Post-History 컨텍스트의 `current_input` 구조화 프리픽스 결합 (`R2-H05`)**:
+   - `chat_history` 뒤에 배치된 `lorebook`/`user_persona`/`worldbook` 블록은 대화 중간 `role="system"` 슬롯 대신 `current_input` 사용자 메시지의 구조화 프리픽스(`[장면 참고 맥락]\n...\n\n[현재 입력]\n...`)로 결합한다.
+3. **근거 검증·오버플로 재시도·장기 요약 보강 (`R2-H04`, `R2-H06`, `R2-M01`~`R2-M03`)**:
+   - `validate_scene_mutation_evidence()`의 `claim_bridged`에 `canonical_target`↔`normalized_claim` 핵심 키워드 앵커 결합을 필수화하고 `character_enter`/`leave`는 실제 대사/스팬 내 캐릭터 이름 출현을 강제한다.
+   - `OpenRouterProvider`/`LMStudioProvider` HTTP 오류는 `status_code`와 안전 요약 메시지를 담은 `ProviderApiError`를 발생시켜 컨텍스트 초과 50% 축소 재시도가 실제 발동하게 한다.
+   - `refresh_rolling_digest()`는 초기 앵커(400자) + 최신 유실 중반 구간(800자) 균형을 유지하고, 매 턴 스냅샷 blob 전수 로드를 피하기 위해 `defer(pre_scene_blob, pre_dynamic_blobs_json)` 경량 조회를 사용한다.
+4. **프론트엔드 복구·접근성·다크 테마 대비 및 Provenance 엄수 (`R2-H07`~`R2-H11`, `R2-M07`~`R2-M09`)**:
+   - `dialog.js`는 `modal.tabIndex = -1`과 단일 `document`-level `keydown` 위임(`getTopController()` 전용, 탈출 시 포커스 회수)을 적용하고, 채팅 `.modal`이 열린 상태에서 `Ctrl+,` z-index 역전을 차단한다.
+   - `variables.css`에 라이트/다크 고대비 `--block-1`..`--block-9` 토큰 및 WCAG AA 충족 시맨틱/보조 텍스트 색상을 정의하고 하드코딩 hex(`#18181b`, `#f59e0b` 등)를 제거한다.
+   - 구현 스웜의 모든 검증 결과는 코더 검증(Coder Verification)으로 기록하고 독립 재감사 PASS를 선기재하지 않는다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| `chat_history` 뒤 블록을 대화 중간 `role="system"` 슬롯으로 유지 | OpenRouter(Claude/Mistral/Gemma/Llama-3)·LM Studio에서 HTTP 400/템플릿 오류를 유발하고, Gemini는 모든 `system`을 최상단 `system_instruction`으로 끌어올려 Post-History 배치 무력화 및 `[user, user]` 연속 메시지를 발생시킴. |
+| `retry_turn_analysis()`에서 과거 턴 재분석 허용 | 중간 턴 재분석이 최신 `SceneState`를 덮어쓰고 후속 턴의 `pre_scene_blob`/`pre_dynamic_blobs_json` 스냅샷 체인을 오염시킴. 과거 턴 수정은 `rewind`로 명시적 분기하는 것이 안전함. |
+| `MemoryRow.turn_number` 비교를 `ds_state.turn_count`로 유지 | 무변화(`no_change`) 턴이 섞이면 `turn_number > turn_count`가 성립해 되감기 시 유효한 과거 아카이브 기억이 대량 오삭제됨. |
+
+### 결과
+
+- `FD-10`×`FD-11` 스냅샷·기억·재분석 경계, 3사 Provider Post-History 및 400 오버플로 재시도, Dark Mode 대비와 키보드 접근성 결함이 닫힌 계약으로 해소된다.
+- 최종 릴리스 판정은 본 Polish Pass 완료 후 별도 읽기 전용 독립 재감사에서 확정한다.

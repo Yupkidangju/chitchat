@@ -1,5 +1,7 @@
 # designs.md
 
+> **[FD-13 갱신 안내 (2026-12-07)]**: 기존 Clean Neo-Brutal 상시 10-메뉴 사이드바 및 네이비·핫핑크/네오-브루탈 컬러 명세(§1~§16)는 **`§21. 채팅 중심 3-존 워크스페이스 · 클릭 오픈 설정 패널 · 미니멀리즘 블랙&화이트 테마 (FD-13)`** 및 `DESIGN_DECISIONS.md DD-45`로 공식 대체되었다. Phase 4 UI 리팩토링과 신규 구현은 §21을 단일 진실원으로 따른다.
+
 ## 1. 개요
 
 `chitchat`의 UI/UX 방향은 **Clean Neo-Brutal Desktop Workspace**로 고정한다. 핵심은 강한 검은 외곽선, 평면적인 카드, 명확한 단계 표시, 과장 없는 색상 대비를 사용해 Provider 설정부터 프롬프트 조립·채팅 실행·Inspector 검증까지 한 번에 이해되는 데스크톱 앱을 만드는 것이다.
@@ -1504,3 +1506,172 @@ submit mutation
 - mutation이 완료되기 전에 이동해도 destination 화면은 유지된다.
 - server 결과는 destination과 분리된 API 재조회로 확인한다.
 - current route에서 실제 mutation 실패가 발생한 경우에만 기존 error toast를 표시한다.
+
+## 20. 실제 화면 점검 및 채팅 가용 폭 복구 (2026-10-02)
+
+- 근거: 연결된 실제 Chrome의 1920×816/1024×768 화면, 현재 `frontend/css/layout.css`, `components.css`, 채팅 DOM. 요청은 하단 입력 폭 수정과 전체 페이지의 깨짐·압축·이탈 점검이다.
+- 재현: `chat-input-area`가 flex지만 wrapper는 남는 폭을 채우지 않는다. 1920px에서 textarea 196px, 1024px에서 36px로 압축된다. 전역 page 1200px 상한도 대화 폭을 줄이고, viewport 기반 chat 높이는 콘텐츠 높이보다 16px 크다.
+- 변경 범위: 채팅 화면은 콘텐츠 가용 폭·높이를 사용하고 중앙 grid/flex의 최소 크기를 0으로 둔다. 입력 wrapper는 전체 폭을 채운다. 600px 이하에서는 입력과 두 버튼을 별도 줄에 배치한다. textarea는 세로 80~160px를 유지한다.
+- 1024~1279px에서도 대화가 세 고정 영역에 압축되지 않도록 기존 compact 채팅(세션 목록 + 대화, 정보 overlay)을 적용한다. 전역 navigation 전환은 기존 1023px 기준을 따른다. 이 결정은 §18의 1024px 3컬럼 기준을 대체한다.
+- 데스크톱 정보 패널 접기 후에도 다시 펼치는 버튼은 화면에 남아야 한다.
+- 순서: CSS 수정 → 실제 앱 새로고침 → 1920/1280/1024/768/320px 채팅과 버튼 확인 → 전체 10개 화면과 주요 modal/탭 점검 → 추가 재현 결함만 표적 수정 → 실제 화면으로 재확인.
+- 검증: 가로 overflow와 하단 화면 이탈이 없어야 하며 입력·전송·사전 확인 버튼은 가려지거나 겹치지 않아야 한다. 변경 규모에 맞는 실행 증거는 `docs/audit/ui_layout_2026-10-02.md`에 기록한다. 장기 RP 체험 완료와 별개의 UI 수정 증거다.
+- 추가 재현: 320px 공급자 페이지의 액션 행이 콘텐츠 폭을 62px 넘는다. 프롬프트 정렬의 5개 flex 항목은 label을 한 글자 폭으로 압축하고 우측 버튼을 밀어낸다. compact 화면에서 공급자 정보·액션은 줄바꿈하고 정렬 항목은 번호·아이콘·label·버튼의 grid 및 다음 줄 key로 배치한다. 저장/정렬 동작은 유지한다.
+- 정보 overlay의 내부 접기 버튼은 overlay를 닫고 열기 버튼으로 focus를 돌린다. desktop 접힘 상태와 overlay 열림 상태를 섞어 내용만 사라진 빈 overlay를 만들지 않는다.
+
+---
+
+## 21. 채팅 중심 3-존 워크스페이스 · 클릭 오픈 설정 패널 · 미니멀리즘 블랙&화이트 테마 (FD-13, Phase 4 기준)
+
+> 상태: **동결된 구현 지시서 (Frozen Design Contract, 2026-12-07)**
+>
+> 상위 계약: `spec.md §19.4.5 (FD-13)`, `DESIGN_DECISIONS.md DD-45`
+>
+> 적용 범위: 기존 상시 240px 10-메뉴 좌측 네비게이션(`#sidebar`), 네이비·핫핑크(`#1a1a2e` / `#e94560`) 및 2~3px 컬러 보더, UI 크롬 이모지를 전면 대체한다. Turn 5~7에서 검증된 SPA 불변조건(ES6 모듈, `data-action` 이벤트 위임, `textContent`/DOM property 안전 렌더링, primary GET `AbortController`, UserPersona/Settings durable mutation, `dialog.js` 포커스 트랩/복원, CSP, WS capability)은 100% 유지한다.
+
+### 21.1 구조도 (ASCII & Mermaid)
+
+#### 데스크톱 3-존 채팅 중심 워크스페이스 (`>= 1280px`, 전체 `100vh`)
+
+```txt
+┌──────────────────┬──────────────────────────────────────────────┬────────────────────────┐
+│ 좌측 세션 레일    │ 중앙 채팅 스테이지 (1fr, 본문 max 760px)      │ 우측 동적 월드 정보 패널│
+│ 240px (접기 가능) │                                              │ 320px (접기 가능)       │
+├──────────────────┼──────────────────────────────────────────────┼────────────────────────┤
+│ chitchat  v1.2   │ [≡] 세션 제목 · 프로필/등장캐릭터  ● WS [정보][설정]│ [상태] [장면] [Inspector]│
+│ [+ 새 세션]      ├──────────────────────────────────────────────┼────────────────────────┤
+│                  │                                              │ 캐릭터 관계 (8축 바)    │
+│ ● 세션 A   [삭제]│  ┌─ 사용자 메시지 ────────────────────────┐  │ 감정 · 방어전략 · 편안함 │
+│   세션 B   [삭제]│  │ ...                                    │  │ 기억 (impact · turn)   │
+│   세션 C   [삭제]│  └────────────────────────────────────────┘  │ 이벤트 · [수동 편집]   │
+│                  │                                              │ [초기화]                │
+│                  │  ┌─ AI 응답 (line-height: 1.65) ──────────┐  │                        │
+│                  │  │ ...                                    │  │ (장면 탭: 장소/시간/요약│
+│                  │  │ [프롬프트][턴 분석][되감기][재생성][재분석]│ │  등장인물/사실/훅/플래그│
+│                  │  └────────────────────────────────────────┘  │  + 수동 편집)           │
+│                  ├──────────────────────────────────────────────┤                        │
+│ ──────────────── │ [장면·관계 분석 중...] (analyzing 상태 배지)  │ (Inspector 탭: 토큰 바, │
+│ [설정 및 관리]   │ ┌──────────────────────────────────┐         │  블록/로어/잘림/스냅샷) │
+│ [라이트/다크]    │ │ 메시지 입력... (Ctrl+Enter/Enter)│[확인][전송]│                     │
+│                  │ └──────────────────────────────────┘         │                        │
+└──────────────────┴──────────────────────────────────────────────┴────────────────────────┘
+```
+
+#### 클릭 오픈 설정/관리 패널 (`#settings-panel`, `role="dialog" aria-modal="true"`)
+
+```txt
+┌─────────────────────── 배경 스크림 rgba(0, 0, 0, 0.45) — 활성 채팅/WS 무중단 유지 ───────────────────────┐
+│   ┌─────────────────────────────────────────────────────────────────────────────────────────────────┐   │
+│   │ 설정 및 관리                                                                             [닫기 ×]│   │
+│   ├────────────────────┬────────────────────────────────────────────────────────────────────────────┤   │
+│   │ 월드 & 캐릭터       │ 선택된 관리 페이지 콘텐츠 (#settings-panel-content)                         │   │
+│   │  • chat-profiles   │  - 기존 9개 data-page 식별자 유지                                           │   │
+│   │  • personas        │  - Primary GET은 패널 탭 전환 시 AbortController로 안전 취소                │   │
+│   │  • user-personas   │  - Create/Update/Delete/Save/Reset은 durable mutation 유지                 │   │
+│   │  • lorebooks       │  - 닫기(Esc / ×) 시 활성 채팅 세션·WS 유지 + 변경 프로필/테마/폰트 비파괴 반영│  │
+│   │  • worldbooks      │                                                                            │   │
+│   │  • prompt-order    │                                                                            │   │
+│   │                    │                                                                            │   │
+│   │ 시스템 & 모델       │                                                                            │   │
+│   │  • providers       │                                                                            │   │
+│   │  • models          │                                                                            │   │
+│   │  • settings        │                                                                            │   │
+│   └────────────────────┴────────────────────────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### 워크스페이스 ↔ 설정 패널 상태 흐름 (Mermaid)
+
+```mermaid
+flowchart LR
+    Boot["앱 진입 (100vh Chat-First)"] --> Rail["좌측 세션 레일 (240px)"]
+    Boot --> Stage["중앙 채팅 스테이지 (1fr / max 760px)"]
+    Boot --> Info["우측 동적 월드 정보 패널 (320px)"]
+
+    Rail -- "설정 및 관리 클릭 / Ctrl+," --> Panel["#settings-panel (aria-modal=true)"]
+    Stage -- "헤더 설정 버튼 클릭" --> Panel
+
+    Panel --> GroupA["월드 & 캐릭터 (6개 data-page)"]
+    Panel --> GroupB["시스템 & 모델 (3개 data-page)"]
+
+    Panel -- "Esc / 닫기 버튼" --> Sync["비파괴 반영 (프로필·테마·폰트)"]
+    Sync --> Stage
+
+    Stage -. "배경 유지: currentSessionId, WebSocket, 스크롤" .-> Stage
+```
+
+### 21.2 주요 영역 및 컴포넌트 책임
+
+| 영역 / ID | 규격 | 역할 및 포함 CTA | 데이터 및 상태 불변조건 |
+|---|---|---|---|
+| **좌측 슬림 세션 레일** (`#session-rail`) | 데스크톱 `240px`, 접기 가능(`collapsed` 시 숨김 + 헤더 토글 유지) | `chitchat` 워드마크 + 버전, `+ 새 세션` CTA, 세션 목록(활성 표시 + 항목별 삭제 버튼 → 확인 모달 `DELETE /api/sessions/{id}`), 하단 고정 `설정 및 관리` 버튼 + `라이트/다크` 테마 즉시 전환 버튼 | 세션 클릭 시 `sessionGeneration++` 및 이전 fetch `AbortController.abort()` 적용(`FD-07`). |
+| **중앙 채팅 스테이지** (`#chat-stage`) | `1fr`, `min-width: 0`, 내부 메시지/컴포저 컬럼 `max-width: 760px` 중앙 정렬 | 상단 `48px` 헤더(레일 토글, 세션 제목, 프로필/등장 캐릭터 요약, WS 상태 dot, `정보 패널` 토글, `설정` 버튼); 본문 타임라인(`line-height: 1.65`, 턴별 인라인 액션: `프롬프트`, `턴 분석`, `되감기`, `재생성`, `재분석`); 하단 컴포저(`textarea`, `전송 전 확인`, `전송`/`중지`, `analyzing` 인라인 배지 `"장면·관계 분석 중..."`) | `isStreaming === true` 동안 Enter 전송 차단. `analyzing` 진입 후 Stop 클릭 시 완성 응답 텍스트 보존. 새로고침 시 `GET /api/sessions/{id}`의 `turn_result_status` 배지 복원. |
+| **우측 동적 월드 정보 패널** (`#dynamic-state-panel`) | 데스크톱 `320px`, 접기 가능 | `상태` / `장면` / `Inspector` 3개 탭(`role="tablist"`). `상태` 탭에 관계 8축, 감정, `active_defense_strategy`, `topic_comfort`, `events`, `memories[].emotional_impact`/`turn_number`, 수동 편집/초기화 CTA. `장면` 탭에 장소/시간/요약/`rolling_digest`/등장 캐릭터(이름 매핑)/사건/사실/훅/플래그 + 수동 편집 CTA(`rolling_digest` 포함). `Inspector` 탭에 토큰 예산 바(`--block-1`..`--block-9`)/블록/로어/잘림/스냅샷 | 턴 완료(`done`) 시 현재 활성 탭을 강제 전환하지 않음. `showPromptSnapshot()`으로 Inspector 탭 전환 시 `aria-selected` 동기화 필수. 정보 패널 닫기 시 열기 버튼으로 포커스 복원. |
+| **클릭 오픈 설정/관리 패널** (`#settings-panel`) | 데스크톱 `min(1080px, 92vw) × min(860px, 90vh)`, 스크림 `rgba(0,0,0,0.45)`; `<1024px` `100vw × 100vh` 풀스크린 시트 | `role="dialog" aria-modal="true"`. 좌측 2개 그룹 메뉴(기존 9개 `data-page` 유지: `chat-profiles`, `personas`, `user-personas`, `lorebooks`, `worldbooks`, `prompt-order` / `providers`, `models`, `settings`), 우측 콘텐츠 호스트(`#settings-panel-content`), 상단 닫기(`×`) | 패널 열기/탭 전환/닫기 중 `disconnectWebSocket()` 호출 금지. 배경 활성 세션·WS·타임라인 스크롤 100% 보존. 패널 내 탭 이동은 전용 generation + `AbortController`로 primary GET 취소 및 durable mutation 유지. 닫기 시 변경된 프로필 목록·테마·`--font-size-base`만 비파괴 동기화. |
+
+### 21.3 Monochrome Editorial B&W 디자인 토큰표 (`frontend/css/variables.css`)
+
+모든 기존 미정의 CSS 변수 6종(`--accent`, `--danger`, `--success`, `--bg-sidebar`, `--surface-elevated`, `--font-mono`)과 `--font-size-base`를 `variables.css`에서 단일 정의한다.
+
+#### 라이트 테마 (기본값, `:root` / `[data-theme="light"]`) 및 다크 테마 (`[data-theme="dark"]`)
+
+| CSS 변수 | Light (`data-theme="light"`, 기본) | Dark (`data-theme="dark"`) | 용도 |
+|---|---|---|---|
+| `--bg-primary` | `#ffffff` | `#09090b` | 메인 채팅 스테이지·기본 캔버스 배경 |
+| `--bg-secondary` | `#fafafa` | `#0f0f12` | 보조 패널·입력·헤더 표면 |
+| `--bg-tertiary` | `#f4f4f5` | `#18181b` | 호버·칩·인라인 배지·비활성 배경 |
+| `--bg-card` | `#ffffff` | `#121215` | 카드·모달·설정 패널 내부 카드 |
+| `--bg-sidebar` | `#fafafa` | `#0c0c0e` | 좌측 세션 레일 및 설정 패널 좌측 메뉴 |
+| `--surface-elevated` | `#ffffff` | `#1c1c21` | 오버레이 다이얼로그·팝오버·드롭다운 표면 |
+| `--text-primary` | `#09090b` | `#fafafa` | 기본 본문·제목·강조 텍스트 |
+| `--text-secondary` | `#52525b` | `#a1a1aa` | 보조 설명·메타 라벨 |
+| `--text-muted` | `#71717a` | `#8e8e98` 이상 (WCAG AA `>= 4.5:1` on `#09090b`/`#121215`) | 비활성 안내·타임스탬프·캡션 (`R2-M07` 대비 보강) |
+| `--accent-primary` | `#09090b` | `#fafafa` | 주요 CTA 채움·활성 상태 표시 |
+| `--accent-primary-fg` | `#ffffff` | `#09090b` | `--accent-primary` 위 전경 텍스트/아이콘 |
+| `--accent` | `#09090b` | `#fafafa` | `--accent-primary` 별칭(레거시 컴포넌트 호환) |
+| `--border` | `#e4e4e7` | `#27272a` | 기본 1px 구조적 경계선 |
+| `--border-strong` | `#18181b` | `#fafafa` | 활성 입력·강조 테두리·포커스 경계 |
+| `--danger` | `#dc2626` | `#f87171` (Dark `.btn-stop` 배경/텍스트 `>= 4.5:1` 보장) | 파괴적 액션 경고·실패 상태 dot(최소 사용, `R2-M07`) |
+| `--success` | `#15803d` (`>= 4.5:1` on `#ffffff`) | `#22c55e` | WS 연결 정상 dot·적용 완료 배지(최소 사용, `R2-M07`) |
+| `--warning` | `#a16207` (`>= 4.5:1` on `#ffffff`) | `#eab308` | 토큰 80%+ 경고·부분 적용(`partial`) 상태(최소 사용, `#f59e0b` 하드코딩 금지, `R2-H11`/`R2-M07`) |
+| `--scrim` | `rgba(0, 0, 0, 0.45)` | `rgba(0, 0, 0, 0.65)` | `#settings-panel` 및 모달 배경 스크림 |
+| `--block-1` .. `--block-9` | 라이트 고대비 무채색/슬레이트 9단계(배경 대비 확보) | 다크 고대비 밝은 무채색/실버 9단계(`.token-budget-track` 위 `>= 3:1` 그래픽 대비 보장) | 프롬프트 Inspector 토큰 예산 바 세그먼트(`R2-H11`: JS 하드코딩 hex 전면 금지) |
+
+#### 공통 레이아웃·타이포·폰트 크기 토큰
+
+| CSS 변수 | 값 | 용도 |
+|---|---|---|
+| `--border-width` | `1px` | 전체 카드·입력·패널 기본 테두리(기존 2~3px 폐지) |
+| `--border-radius` | `6px` | 버튼·입력·배지·목록 항목 |
+| `--border-radius-lg` | `10px` | 모달·`#settings-panel`·카드 |
+| `--font-sans` | `'Noto Sans KR', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif` | 기본 UI/대화 폰트 |
+| `--font-mono` | `'JetBrains Mono', 'D2Coding', ui-monospace, SFMono-Regular, monospace` | ID 칩·JSON·토큰 수치·프롬프트 스냅샷 |
+| `--font-size-base` | `15px` (기본 `medium`; `small`: `13px`, `large`: `17px`) | `body` `font-size`에 직접 연결(`settings` 변경 및 앱 기동 시 `document.documentElement.style.setProperty('--font-size-base', ...)` 적용) |
+| `--chat-line-height` | `1.65` | 중앙 채팅 타임라인 메시지 본문 가독성 |
+| `--chat-max-width` | `760px` | 중앙 채팅 메시지/컴포저 최대 폭 |
+
+### 21.4 Zero-Emoji UI Chrome 규칙
+
+- 앱 UI 크롬(세션 레일, 헤더, 탭 라벨, 버튼, 배지, 설정 패널 메뉴, 빈 상태, 토스트, 모달 제목)에 **유니코드 이모지(`💬`, `⚙️`, `🔍`, `🎬`, `🌐`, `🎨`, `🗂️`, `✨`, `🗑️` 등) 사용을 전면 금지한다.**
+- 아이콘이 필요한 UI 요소는 **단색(`stroke="currentColor"`, `stroke-width="1.5"`, `fill="none"`) 인라인 SVG(`16px` 또는 `18px`, `aria-hidden="true"`) + 명시적 텍스트 라벨**(또는 아이콘 전용 토글 버튼의 `aria-label` + `title`)만 사용한다.
+- 이 규칙은 UI 크롬에만 적용되며, 사용자가 입력하거나 AI가 생성한 대화/페르소나 콘텐츠 내 이모지는 임의로 제거하지 않는다.
+
+### 21.5 접근성, 반응형, 상태 및 오류 처리 기준
+
+1. **반응형 브레이크포인트**
+   - `>= 1280px`: 3-존 전체 표시(`240px` 세션 레일 + `1fr` 중앙 채팅 + `320px` 우측 정보 패널). 좌/우 패널은 독립 접기·펼치기 가능.
+   - `1024px ~ 1279px`: 좌측 세션 레일(`240px`) + 중앙 채팅(`1fr`) 유지, 우측 정보 패널은 헤더 `정보 패널` 버튼으로 열리는 오버레이 드로어로 전환.
+   - `< 1024px`: 좌측 세션 레일과 우측 정보 패널 모두 오버레이 드로어로 전환하여 중앙 채팅이 전체 폭 점유(드로어 토글 버튼 `aria-expanded` 동기화, 열림 시 내부 포커스 이동, 세션 클릭 시 모바일 레일 자동 닫힘 — `R2-M07`). `#settings-panel`은 **`100vw × 100vh` 풀스크린 시트**(`border-radius: 0`, 상단 고정 헤더 + 가로/드롭다운 탭 네비게이션)로 전환.
+   - `< 600px`: 하단 컴포저의 입력창과 액션 버튼(`전송 전 확인`, `전송/중지`)을 2단 스택으로 배치하고, `.chat-stage-header` 및 `.prompt-block-item`이 줄바꿈/유연 축소되어 가로 오버플로 `0px`를 유지한다(`R2-M07`).
+2. **키보드 & ARIA 접근성 (`R2-H10`, `R2-M07` 보강)**
+   - 전역 단축키: `Ctrl+,`(macOS `Cmd+,`)로 `#settings-panel` 열기/닫기. 단, 다른 채팅 `.modal`(`z-index: 1400`)이 최상단에 열려 있는 경우 스태킹/포커스 역전을 막기 위해 단축키를 차단한다(`R2-H10`).
+   - `#settings-panel` 및 모든 모달(세션 생성/삭제 확인, VibeFill 40개 승인 모달, 상태 수동 편집 모달)은 스택형 `dialog.js` 공용 컨트롤러를 사용해 `role="dialog"`, `aria-modal="true"`, `aria-labelledby`, `modal.tabIndex = -1`, 단일 `document`-level `keydown` 위임(최상위 `getTopController()`만 `Esc`/`Tab` 처리, 포커스가 모달 밖으로 이탈해도 모달 내부 첫/끝 요소로 회수, `summary`/`a[href]` 포함), 닫기 시 원래 트리거 요소 포커스 복원을 강제한다(`R2-H10`).
+   - 우측 정보 패널 탭 및 `#settings-panel` 메뉴는 유효한 ARIA 구조(`role="tablist"` 직계 `role="tab"` + `aria-selected` + `role="tabpanel"`, `ul[role="tablist"] > li > button[role="tab"]` 위반 금지 또는 `li[role="presentation"]`)와 화살표 키 이동을 지원하며, `showPromptSnapshot()` 등 프로그래매틱 탭 전환 시 `aria-selected`를 반드시 동기화한다(`R2-M07`).
+   - 모든 상태 표시(WS 연결, `analyzing`, `applied`, `partial`, `no_change`, `failed`)는 색상 dot 단독 사용을 금지하고 반드시 텍스트 라벨을 병기한다.
+   - 대비: 라이트/다크 본문·보조·뮤트 텍스트(`--text-muted`), Dark `.btn-stop`, Light `--success`/`--warning` 텍스트 모두 WCAG AA(`>= 4.5:1`)를 충족하고, Dark Mode 토큰 예산 바(`--block-1`..`--block-9`)는 비텍스트 UI 그래픽 대비(`>= 3.0:1`)를 보장한다(`R2-H11`, `R2-M07`).
+3. **상태 및 오류 처리 기준 (`R2-H07`, `R2-H08`, `R2-H09` 보강)**
+   - **WS 연결 상태**: 헤더 dot + 라벨(`연결됨` / `재연결 중` / `연결 끊김`). 연결 끊김 상태에서 전송 또는 `재생성` 시도 시 무음 실패·입력 유실 금지(`#chat-input` 복원 + 재연결 안내 토스트 및 복구 버튼 노출).
+   - **스트리밍 & 후처리 상태**: 스트리밍 중 `전송`→`중지` 전환 및 Enter 차단. `중지` 클릭 시 즉시 전송 버튼을 복원하지 않고 `"중지 요청 중..."` 비활성 상태로 서버 확인(`STREAM_CANCELLED`/종료)을 대기한다(`R2-H07`). `{"type": "analyzing"}` 수신 시 컴포저 상단에 `"장면·관계 분석 중..."` 인라인 배지 표시(완성 AI 응답 본문은 유지). `analyzing` 중단 또는 `data.committed === true` 오류 시 완성 응답을 보존하고 `statusCode='failed'`로 `재분석` 버튼을 즉시 노출한다(`R2-H07`). `{"type": "done"}` 수신 시 배지 해소 및 해당 턴 상태 배지 갱신(우측 패널 탭 강제 변경 없음).
+   - **세션 전환 캐시 & 재생성 가드**: 세션 전환/삭제 시 `chat_composer.js`의 `lastSceneState`/`characterNameById`/`lastDynamicCharacters`를 즉시 초기화하고, `재생성` 버튼은 마지막 어시스턴트 버블에만 노출하며 중복 클릭을 차단한다(`R2-H08`).
+   - **API 검증 오류 (`FD-06`, `R2-H09`)**: `api.js` `apiError()`가 `422` 응답의 `error.details[{field, message}]`를 에러 메시지에 결합해 토스트로 노출하며 `409 Conflict` 참조 차단은 원인 엔티티와 해결 방법을 안내한다.
+   - **안전 렌더링**: 모든 외부·DB·LLM·오류 문자열은 `textContent` 또는 DOM property API로만 바인딩하며 인라인 `onclick`과 미인코딩 `innerHTML` 보간을 금지한다.

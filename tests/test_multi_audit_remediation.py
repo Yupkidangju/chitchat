@@ -138,7 +138,9 @@ def test_fin_f005_f012_total_budget_and_exact_history_provenance() -> None:
         history_message_ids=["m1", "m2", "m3"],
     )
     assert result.total_tokens <= 80
-    assert result.messages[-1].content == "now"
+    # FD-05: 연속 user(고아 latest + current_input now)는 줄바꿈으로 병합되어 역할 교대를 유지한다.
+    assert result.messages[-1].role == "user"
+    assert result.messages[-1].content.endswith("now")
     roles = [message.role for message in result.messages if message.content == "same"]
     assert roles in ([], ["user", "assistant"])
 
@@ -199,11 +201,12 @@ def test_fin_f007_blank_and_duplicate_lore_keys_rejected() -> None:
             id="le_1", lorebook_id="lb_1", title="T",
             activation_keys=["   "], content="C",
         )
-    with pytest.raises(ValidationError):
-        LoreEntryData(
-            id="le_1", lorebook_id="lb_1", title="T",
-            activation_keys=["Magic", " magic "], content="C",
-        )
+    # FD-03 / CRIT-04: casefold 중복 키는 순서 보존으로 자동 중복 제거된다.
+    deduped = LoreEntryData(
+        id="le_1", lorebook_id="lb_1", title="T",
+        activation_keys=["Magic", " magic "], content="C",
+    )
+    assert deduped.activation_keys == ["Magic"]
     unsafe = LoreEntryData.model_construct(
         id="le_1", lorebook_id="lb_1", title="T",
         activation_keys=[" "], content="C", priority=100, enabled=True,

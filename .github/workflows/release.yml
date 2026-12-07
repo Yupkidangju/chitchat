@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify Quality, Tests & Version
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev]"
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/v}"
+          .venv/bin/python - "$TAG_NAME" <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+          from chitchat import __version__
+
+          tag_ver = sys.argv[1]
+          toml_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          assert tag_ver == __version__ == toml_ver, (
+              f"Version mismatch: tag={tag_ver}, __init__={__version__}, pyproject={toml_ver}"
+          )
+          print(f"VERSION_MATCH_OK: {tag_ver}")
+          PY
+
+      - name: Run Ruff lint
+        run: .venv/bin/ruff check .
+
+      - name: Run Mypy type check
+        run: .venv/bin/mypy src/chitchat
+
+      - name: Run Pytest suite
+        run: .venv/bin/pytest -q
+
+      - name: Verify fresh Alembic migration & CASCADE DDL
+        run: |
+          .venv/bin/python - <<'PY'
+          import sqlite3
+          import tempfile
+          from pathlib import Path
+          from chitchat.db.migrations import run_migrations
+
+          with tempfile.TemporaryDirectory() as td:
+              db = Path(td) / "release_fresh.sqlite3"
+              run_migrations(db)
+              con = sqlite3.connect(db)
+              fk = con.execute("PRAGMA foreign_key_check").fetchall()
+              ver = con.execute("SELECT version_num FROM alembic_version").fetchall()
+              cm_ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chat_messages'").fetchone()[0]
+              tr_ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_results'").fetchone()[0]
+              con.close()
+              assert ver == [("f94c1a7b3e20",)], f"Unexpected revision: {ver}"
+              assert fk == [], f"Foreign key check failed: {fk}"
+              assert "ON DELETE CASCADE" in cm_ddl
+              assert tr_ddl.count("ON DELETE CASCADE") == 3
+              print("MIGRATION_OK:", ver)
+          PY
+
+      - name: Verify frontend JS syntax
+        run: |
+          for f in frontend/js/*.js frontend/js/pages/*.js scripts/verify_*.mjs; do
+            node --check "$f"
+          done
+
+  build:
+    name: Build (${{ matrix.os }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create .venv and install dependencies (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev]"
+
+      - name: Create .venv and install dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python.exe -m pip install --upgrade pip
+          .venv\Scripts\pip.exe install -e ".[dev]"
+
+      - name: Build packaged archive (Unix)
+        if: runner.os != 'Windows'
+        run: .venv/bin/python scripts/build.py --skip-tests --clean --zip
+
+      - name: Build packaged archive (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: .venv\Scripts\python.exe scripts/build.py --skip-tests --clean --zip
+
+      - name: Upload build archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chitchat-${{ matrix.os }}
+          path: output/chitchat-v*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum chitchat-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

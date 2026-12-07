@@ -83,6 +83,52 @@ class AIPersonaData(BaseModel):
 
 # --- 로어북 ---
 
+# FD-03 / CRIT-04: LoreEntry 쓰기/읽기 단일 진실원 제약 상수
+LORE_CONTENT_MIN_LEN = 1
+LORE_CONTENT_MAX_LEN = 6000
+LORE_CONTENT_MAX_BYTES = 16 * 1024
+LORE_KEYS_MIN_COUNT = 1
+LORE_KEYS_MAX_COUNT = 16
+LORE_KEY_MAX_LEN = 80
+
+
+def validate_lore_content(value: str) -> str:
+    """LoreEntry content 길이 및 UTF-8 바이트 상한을 검증한다."""
+    if not value.strip():
+        raise ValueError("content는 공백이 아닌 1자 이상이어야 합니다.")
+    if not LORE_CONTENT_MIN_LEN <= len(value) <= LORE_CONTENT_MAX_LEN:
+        raise ValueError(
+            f"content는 {LORE_CONTENT_MIN_LEN}~{LORE_CONTENT_MAX_LEN}자여야 합니다.",
+        )
+    if len(value.encode("utf-8")) > LORE_CONTENT_MAX_BYTES:
+        raise ValueError("content는 UTF-8 16 KiB를 초과할 수 없습니다.")
+    return value
+
+
+def normalize_lore_activation_keys(
+    value: list[str],
+    *,
+    max_key_len: int = LORE_KEY_MAX_LEN,
+) -> list[str]:
+    """activation_keys의 공백을 제거하고 casefold 기준 중복을 순서 보존으로 제거한다."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_key in value:
+        key = raw_key.strip()
+        if not key:
+            raise ValueError("activation key는 공백 제거 후 1자 이상이어야 합니다.")
+        if len(key) > max_key_len:
+            raise ValueError(f"activation key는 {max_key_len}자 이하여야 합니다.")
+        folded = key.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        cleaned.append(key)
+    if not cleaned:
+        raise ValueError("activation_keys는 1개 이상이어야 합니다.")
+    return cleaned
+
+
 class LoreEntryData(BaseModel):
     """로어북 엔트리 (키워드 기반 조건부 삽입).
 
@@ -93,28 +139,20 @@ class LoreEntryData(BaseModel):
     id: str
     lorebook_id: str
     title: str = Field(min_length=1, max_length=120)
-    activation_keys: list[str] = Field(min_length=1, max_length=32)
-    content: str = Field(min_length=1, max_length=6000)
+    activation_keys: list[str] = Field(min_length=LORE_KEYS_MIN_COUNT, max_length=32)
+    content: str = Field(min_length=LORE_CONTENT_MIN_LEN, max_length=LORE_CONTENT_MAX_LEN)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True
+
+    @field_validator("content")
+    @classmethod
+    def validate_content_bounds(cls, value: str) -> str:
+        return validate_lore_content(value)
 
     @field_validator("activation_keys")
     @classmethod
     def validate_activation_keys(cls, value: list[str]) -> list[str]:
-        cleaned: list[str] = []
-        seen: set[str] = set()
-        for raw_key in value:
-            key = raw_key.strip()
-            folded = key.casefold()
-            if not key:
-                raise ValueError("activation key는 공백 제거 후 1자 이상이어야 합니다.")
-            if len(key) > 120:
-                raise ValueError("activation key는 120자 이하여야 합니다.")
-            if folded in seen:
-                raise ValueError("activation key는 대소문자 무시 기준으로 중복될 수 없습니다.")
-            seen.add(folded)
-            cleaned.append(key)
-        return cleaned
+        return normalize_lore_activation_keys(value, max_key_len=120)
 
 
 class LorebookData(BaseModel):
@@ -137,6 +175,7 @@ class WorldEntryData(BaseModel):
     id: str
     worldbook_id: str
     title: str = Field(min_length=1, max_length=120)
+    category: str = Field(default="", max_length=64)
     content: str = Field(min_length=1, max_length=6000)
     priority: int = Field(default=100, ge=0, le=1000)
     enabled: bool = True

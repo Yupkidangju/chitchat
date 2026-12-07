@@ -13,7 +13,8 @@ class TestKeywordMatching:
         entries = [_entry("1", "유물", ["유물", "artifact"], "고대 유물 설명")]
         blocks = match_lore_entries(entries, ["오늘 유물을 발견했다"])
         assert len(blocks) == 1
-        assert blocks[0].content == "고대 유물 설명"
+        assert "유물" in blocks[0].content
+        assert "고대 유물 설명" in blocks[0].content
 
     def test_casefold_match(self) -> None:
         """대소문자 무시 매칭."""

@@ -1,36 +1,70 @@
 /* frontend/css/variables.css */
-/* [v1.0.0] 디자인 토큰 — Neo-Brutal Desktop Workspace 테마 웹 전환 */
-/* [v1.0.0] 다크 테마(기본) + 라이트 테마(data-theme="light") 이중 팔레트 */
+/* Monochrome Editorial B&W 이중 테마 디자인 토큰 (FD-13, designs.md §21.3) */
 
-:root {
-  /* 색상 팔레트 — 다크 테마 (기본) */
-  --bg-primary: #1a1a2e;
-  --bg-secondary: #16213e;
-  --bg-tertiary: #0f3460;
-  --bg-card: #1e2a4a;
+:root,
+[data-theme="light"] {
+  color-scheme: light;
 
-  --text-primary: #e8e8e8;
-  --text-secondary: #a0a0b0;
-  --text-muted: #6b6b80;
+  /* 색상 팔레트 — Monochrome Light (기본) */
+  --bg-primary: #ffffff;
+  --bg-secondary: #fafafa;
+  --bg-tertiary: #f4f4f5;
+  --bg-card: #ffffff;
+  --bg-sidebar: #fafafa;
+  --surface-elevated: #ffffff;
 
-  --accent-primary: #e94560;
-  --accent-secondary: #533483;
-  --accent-success: #00b894;
-  --accent-warning: #fdcb6e;
-  --accent-danger: #ff6b6b;
-  --accent-info: #74b9ff;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #5e5e66;
 
-  --border: #2d2d44;
-  --border-strong: #e94560;
+  --accent-primary: #09090b;
+  --accent-primary-fg: #ffffff;
+  --accent-secondary: #27272a;
+  --accent: #09090b;
+
+  --border: #e4e4e7;
+  --border-strong: #18181b;
+
+  /* 최소 시맨틱 토큰 (WCAG AA >= 4.5:1 대비 준수) */
+  --danger: #dc2626;
+  --danger-solid: #b91c1c;
+  --success: #15803d;
+  --warning: #925806;
+  --accent-danger: var(--danger);
+  --accent-success: var(--success);
+  --accent-warning: var(--warning);
+  --accent-info: #52525b;
+
+  /* Inspector 토큰 블록 팔레트 — Light (.token-budget-track #f4f4f5 대비 >= 4.4:1) */
+  --block-1: #09090b;
+  --block-2: #27272a;
+  --block-3: #3f3f46;
+  --block-4: #52525b;
+  --block-5: #6b6b76;
+  --block-6: #334155;
+  --block-7: #475569;
+  --block-8: #1e293b;
+  --block-9: #71717a;
+
+  --scrim: rgba(0, 0, 0, 0.45);
+  --hover-bg: rgba(9, 9, 11, 0.05);
+  --active-bg: rgba(9, 9, 11, 0.09);
 
   /* 타이포그래피 */
-  --font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-size-xs: 11px;
+  --font-sans: 'Noto Sans KR', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-family: var(--font-sans);
+  --font-mono: 'JetBrains Mono', 'D2Coding', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --font-size-base: 15px;
+  --font-size-xs: 11.5px;
   --font-size-sm: 13px;
   --font-size-md: 15px;
-  --font-size-lg: 18px;
-  --font-size-xl: 24px;
-  --font-size-xxl: 32px;
+  --font-size-lg: 17px;
+  --font-size-xl: 20px;
+  --font-size-xxl: 26px;
+
+  --chat-line-height: 1.65;
+  --chat-max-width: 760px;
 
   /* 간격 */
   --space-xs: 4px;
@@ -39,43 +73,69 @@
   --space-lg: 24px;
   --space-xl: 32px;
 
-  /* 테두리 */
-  --border-width: 2px;
-  --border-radius: 8px;
-  --border-radius-lg: 12px;
+  /* 테두리 (1px 미니멀리즘) */
+  --border-width: 1px;
+  --border-radius: 6px;
+  --border-radius-lg: 10px;
 
   /* 그림자 */
-  --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.3);
-  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
-  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.05);
+  --shadow-md: 0 4px 16px rgba(9, 9, 11, 0.08);
+  --shadow-lg: 0 16px 40px rgba(9, 9, 11, 0.14);
 
   /* 트랜지션 */
-  --transition-fast: 150ms ease;
-  --transition-normal: 250ms ease;
+  --transition-fast: 140ms ease;
+  --transition-normal: 220ms ease;
 }
 
-/* [v1.0.0] 라이트 테마 — data-theme="light" 속성으로 활성화 */
-[data-theme="light"] {
-  --bg-primary: #f0f2f5;
-  --bg-secondary: #ffffff;
-  --bg-tertiary: #e8ecf1;
-  --bg-card: #ffffff;
+/* Monochrome Dark — data-theme="dark" */
+[data-theme="dark"] {
+  color-scheme: dark;
 
-  --text-primary: #1a1a2e;
-  --text-secondary: #555770;
-  --text-muted: #8e90a6;
+  --bg-primary: #09090b;
+  --bg-secondary: #0f0f12;
+  --bg-tertiary: #18181b;
+  --bg-card: #121215;
+  --bg-sidebar: #0c0c0e;
+  --surface-elevated: #1c1c21;
 
-  --accent-primary: #d63384;
-  --accent-secondary: #6610f2;
-  --accent-success: #00b894;
-  --accent-warning: #f0932b;
-  --accent-danger: #eb4d4b;
-  --accent-info: #0984e3;
+  --text-primary: #fafafa;
+  --text-secondary: #b4b4bd;
+  --text-muted: #94949e;
 
-  --border: #d1d5db;
-  --border-strong: #d63384;
+  --accent-primary: #fafafa;
+  --accent-primary-fg: #09090b;
+  --accent-secondary: #d4d4d8;
+  --accent: #fafafa;
 
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08);
-  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.1);
-  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.12);
+  --border: #27272a;
+  --border-strong: #fafafa;
+
+  --danger: #f87171;
+  --danger-solid: #b91c1c;
+  --success: #22c55e;
+  --warning: #eab308;
+  --accent-danger: var(--danger);
+  --accent-success: var(--success);
+  --accent-warning: var(--warning);
+  --accent-info: #b4b4bd;
+
+  /* Inspector 토큰 블록 팔레트 — Dark (.token-budget-track #18181b 대비 >= 4.8:1) */
+  --block-1: #fafafa;
+  --block-2: #e4e4e7;
+  --block-3: #d4d4d8;
+  --block-4: #b4b4bd;
+  --block-5: #a1a1aa;
+  --block-6: #cbd5e1;
+  --block-7: #94a3b8;
+  --block-8: #e2e8f0;
+  --block-9: #7e8694;
+
+  --scrim: rgba(0, 0, 0, 0.65);
+  --hover-bg: rgba(250, 250, 250, 0.06);
+  --active-bg: rgba(250, 250, 250, 0.11);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 44px rgba(0, 0, 0, 0.6);
 }

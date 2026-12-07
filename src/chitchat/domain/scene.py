@@ -2,12 +2,19 @@
 # [v1.2.0] 장면 상태 및 턴 결과 Pydantic 모델 정의
 
 import re
+import unicodedata
 from typing import Literal, Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PrimitiveFlag = str | int | bool
 FLAG_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 MAX_SCENE_EVIDENCE_ITEMS = 227
+MAX_SCENE_LIST_ITEMS = 32
+MAX_SCENE_FLAGS = 64
+
+
+def _normalize_item_key(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 def _validate_string_list(lst: list[str], field_name: str) -> list[str]:
     """문자열 리스트의 개별 원소 길이(1..500자, strip 적용)와 중복을 검증한다."""
@@ -61,6 +68,8 @@ class SceneState(BaseModel):
     active_facts: list[str] = Field(default_factory=list, max_length=32)
     unresolved_hooks: list[str] = Field(default_factory=list, max_length=32)
     scene_flags: dict[str, PrimitiveFlag] = Field(default_factory=dict)
+    # FD-11: 64메시지 초과 장기 세션의 롤링 누적 요약 (최대 1200자)
+    rolling_digest: str = Field(default="", max_length=1200)
     revision: int = Field(default=1, ge=1)
     updated_turn: int = Field(default=0, ge=0)
     updated_at_iso: str = ""
@@ -88,59 +97,82 @@ class SceneState(BaseModel):
         next_time = self.time_label if patch.time_label is None else patch.time_label
         next_summary = self.situation_summary if patch.situation_summary is None else patch.situation_summary
 
-        # 4. characters_left 제거 후 characters_entered 추가
-        current_chars = set(self.present_character_ids)
+        # 4. characters_left 제거 후 characters_entered 추가 (FD-04: 삽입 순서 보존)
+        next_chars = list(self.present_character_ids)
         for c in patch.characters_left:
-            if c not in current_chars:
+            if c not in next_chars:
                 raise ValueError(f"현재 장면에 없는 character를 퇴장 처리하려 했습니다: '{c}'")
-            current_chars.remove(c)
+            next_chars.remove(c)
         for c in patch.characters_entered:
-            if c in current_chars:
+            if c in next_chars:
                 raise ValueError(f"이미 존재하는 character를 재입장 처리하려 했습니다: '{c}'")
-            current_chars.add(c)
-        next_chars = sorted(list(current_chars))
+            next_chars.append(c)
 
-        # 5. events_resolved 제거 후 events_added 추가
-        current_events = set(self.active_events)
+        # 5. events_resolved 제거 후 events_added 추가 (FD-04: 삽입 순서 보존 + 32개 FIFO 퇴거)
+        next_events = list(self.active_events)
         for e in patch.events_resolved:
-            if e not in current_events:
+            norm_e = _normalize_item_key(e)
+            match_idx = next((idx for idx, existing in enumerate(next_events) if _normalize_item_key(existing) == norm_e), None)
+            if match_idx is None:
                 raise ValueError(f"현재 active_events에 없는 event를 해결 처리하려 했습니다: '{e}'")
-            current_events.remove(e)
+            next_events.pop(match_idx)
+        existing_event_keys = {_normalize_item_key(item) for item in next_events}
         for e in patch.events_added:
-            current_events.add(e)
-        next_events = sorted(list(current_events))
+            norm_e = _normalize_item_key(e)
+            if norm_e not in existing_event_keys:
+                next_events.append(e)
+                existing_event_keys.add(norm_e)
+        if len(next_events) > MAX_SCENE_LIST_ITEMS:
+            next_events = next_events[-MAX_SCENE_LIST_ITEMS:]
 
-        current_facts = set(self.active_facts)
+        next_facts = list(self.active_facts)
         for fact in patch.facts_removed:
-            current_facts.discard(fact)
-        current_facts.update(patch.facts_added)
-        next_facts = sorted(current_facts)
+            norm_f = _normalize_item_key(fact)
+            next_facts = [item for item in next_facts if _normalize_item_key(item) != norm_f]
+        existing_fact_keys = {_normalize_item_key(item) for item in next_facts}
+        for fact in patch.facts_added:
+            norm_f = _normalize_item_key(fact)
+            if norm_f not in existing_fact_keys:
+                next_facts.append(fact)
+                existing_fact_keys.add(norm_f)
+        if len(next_facts) > MAX_SCENE_LIST_ITEMS:
+            next_facts = next_facts[-MAX_SCENE_LIST_ITEMS:]
 
-        current_hooks = set(self.unresolved_hooks)
+        next_hooks = list(self.unresolved_hooks)
         for hook in patch.hooks_resolved:
-            current_hooks.discard(hook)
-        current_hooks.update(patch.hooks_added)
-        next_hooks = sorted(current_hooks)
+            norm_h = _normalize_item_key(hook)
+            next_hooks = [item for item in next_hooks if _normalize_item_key(item) != norm_h]
+        existing_hook_keys = {_normalize_item_key(item) for item in next_hooks}
+        for hook in patch.hooks_added:
+            norm_h = _normalize_item_key(hook)
+            if norm_h not in existing_hook_keys:
+                next_hooks.append(hook)
+                existing_hook_keys.add(norm_h)
+        if len(next_hooks) > MAX_SCENE_LIST_ITEMS:
+            next_hooks = next_hooks[-MAX_SCENE_LIST_ITEMS:]
 
-        # 6. flags_removed 제거 후 flags_set 적용
+        # 6. flags_removed 제거 후 flags_set 적용 (FD-04: 삽입 순서 보존 + 64개 FIFO 퇴거)
         current_flags = dict(self.scene_flags)
         for f in patch.flags_removed:
-            if f not in current_flags:
-                current_flags.pop(f, None)
-            else:
-                current_flags.pop(f)
+            current_flags.pop(f, None)
         for k, v in patch.flags_set.items():
+            if k in current_flags:
+                # 갱신된 키는 최신 순서로 유지
+                del current_flags[k]
             current_flags[k] = v
+        while len(current_flags) > MAX_SCENE_FLAGS:
+            oldest_key = next(iter(current_flags))
+            del current_flags[oldest_key]
 
         # 7. 실제 값이 하나 이상 바뀌었는지 검증
         has_changed = (
             next_location != self.location or
             next_time != self.time_label or
             next_summary != self.situation_summary or
-            set(next_chars) != set(self.present_character_ids) or
-            set(next_events) != set(self.active_events) or
-            set(next_facts) != set(self.active_facts) or
-            set(next_hooks) != set(self.unresolved_hooks) or
+            next_chars != self.present_character_ids or
+            next_events != self.active_events or
+            next_facts != self.active_facts or
+            next_hooks != self.unresolved_hooks or
             current_flags != self.scene_flags
         )
         if not has_changed:
@@ -156,6 +188,7 @@ class SceneState(BaseModel):
             active_facts=next_facts,
             unresolved_hooks=next_hooks,
             scene_flags=current_flags,
+            rolling_digest=self.rolling_digest,
             revision=self.revision + 1,
             updated_turn=turn_number,
             updated_at_iso=now_iso
@@ -248,7 +281,7 @@ TurnOutcome = Literal[
     "scene_transition",
     "no_state_change",
 ]
-AnalysisStatus = Literal["applied", "no_change", "failed"]
+AnalysisStatus = Literal["applied", "partial", "no_change", "failed"]
 DynamicStateMode = Literal["ai", "unchanged"]
 
 
@@ -281,6 +314,13 @@ class TurnResult(BaseModel):
         if self.analysis_status == "applied":
             if self.scene_patch is None and self.dynamic_state_mode == "unchanged":
                 raise ValueError("analysis_status가 'applied'이면 scene 또는 dynamic 변경이 필요합니다.")
+        elif self.analysis_status == "partial":
+            if self.scene_patch is not None:
+                raise ValueError("analysis_status가 'partial'인 경우 실패한 scene_patch는 None이어야 합니다.")
+            if self.dynamic_state_mode == "unchanged":
+                raise ValueError("analysis_status가 'partial'이면 유효한 dynamic 상태 변경이 필요합니다.")
+            if not self.analysis_error:
+                raise ValueError("analysis_status가 'partial'인 경우 analysis_error가 필수입니다.")
         elif self.analysis_status == "no_change":
             if self.scene_patch is not None or self.analysis_error is not None:
                 raise ValueError("analysis_status가 'no_change'인 경우 scene_patch와 analysis_error는 None이어야 합니다.")

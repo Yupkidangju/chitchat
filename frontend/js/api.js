@@ -7,7 +7,23 @@ export const API_BASE = '/api';
 
 async function apiError(res) {
   const body = await res.json().catch(() => ({}));
-  return new Error(body?.error?.message || body?.detail || `HTTP ${res.status}`);
+  const base = body?.error?.message || body?.detail || `HTTP ${res.status}`;
+  const details = Array.isArray(body?.error?.details)
+    ? body.error.details
+      .map(item => {
+        if (typeof item === 'string') return item;
+        const field = item?.field ? String(item.field) : '';
+        const msg = item?.message ? String(item.message) : '';
+        return field && msg ? `${field}: ${msg}` : (msg || field);
+      })
+      .filter(Boolean)
+    : [];
+  const message = details.length > 0 ? `${base} (${details.join(' / ')})` : base;
+  const err = new Error(message);
+  err.status = res.status;
+  err.code = body?.error?.code || null;
+  err.details = details;
+  return err;
 }
 
 /**
@@ -51,6 +67,21 @@ export async function apiPost(path, body, { signal } = {}) {
 export async function apiPut(path, body, { signal } = {}) {
   const res = await fetch(`${API_BASE}${path}`, fetchOptions({ signal }, {
     method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }));
+  if (!res.ok) {
+    throw await apiError(res);
+  }
+  return res.json();
+}
+
+/**
+ * PATCH 요청을 보낸다.
+ */
+export async function apiPatch(path, body, { signal } = {}) {
+  const res = await fetch(`${API_BASE}${path}`, fetchOptions({ signal }, {
+    method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   }));
@@ -122,13 +153,11 @@ export function showToast(message, type = 'info', duration = 3000) {
     document.body.appendChild(container);
   }
 
-  // 토스트 요소 생성
+  // 토스트 요소 생성 (FD-13 Zero-Emoji Chrome: 시맨틱 보더 + 텍스트)
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
-
-  // 아이콘 매핑
-  const icons = { success: '✅', error: '❌', info: 'ℹ️', warning: '⚠️' };
-  toast.textContent = `${icons[type] || 'ℹ️'} ${message}`;
+  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  toast.textContent = String(message);
 
   container.appendChild(toast);
 

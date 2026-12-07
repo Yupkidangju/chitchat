@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import IntegrityError
 
 from chitchat.config.user_preferences import UserPreferences
 from chitchat.config.settings import AppSettings
@@ -112,6 +113,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     chat_service = ChatService(
         repos, provider_registry, key_store, prompt_service, dynamic_state_engine, post_turn_analyzer
     )
+    # FD-09 / MED-03: 서버 비정상 종료로 streaming 상태에 고착된 세션을 기동 시 stopped로 일괄 복구
+    recovered_count = chat_service.recover_stuck_streaming_sessions()
+    if recovered_count:
+        logger.warning("기동 시 streaming 고착 세션 %d건을 stopped로 복구했습니다.", recovered_count)
     vibe_fill_service = VibeFillService(repos, provider_registry, key_store)
     profile_service = ProfileService(repos)
 
@@ -145,13 +150,92 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    def _safe_validation_message(err: dict[str, typing.Any]) -> str:
+        err_type = str(err.get("type", ""))
+        raw_msg = str(err.get("msg", ""))
+        if err_type == "missing":
+            return "필수 입력 항목입니다."
+        if err_type == "string_too_short":
+            return "입력 길이가 최소 기준보다 짧습니다."
+        if err_type == "string_too_long":
+            return "입력 길이가 최대 허용치를 초과했습니다."
+        if err_type in {"too_short", "list_too_short"}:
+            return "항목 개수가 최소 기준보다 적습니다."
+        if err_type in {"too_long", "list_too_long"}:
+            return "항목 개수가 최대 허용치를 초과했습니다."
+        if err_type in {"greater_than_equal", "less_than_equal", "greater_than", "less_than"}:
+            return "허용된 숫자 범위를 벗어났습니다."
+        if err_type == "value_error" and raw_msg.startswith("Value error, "):
+            return raw_msg[len("Value error, "):][:200]
+        return "입력 형식이 올바르지 않습니다."
+
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(
-        _request: Request, _exc: RequestValidationError,
+        _request: Request, exc: RequestValidationError,
     ) -> JSONResponse:
+        # FD-06 / HIGH-10: 안전한 field 경로와 한국어 사유 메시지를 구조화 반환
+        details = [
+            {
+                "field": ".".join(str(part) for part in err.get("loc", ())),
+                "message": _safe_validation_message(err),
+            }
+            for err in exc.errors()[:20]
+        ]
+        summary_msg = details[0]["message"] if details else "요청 값이 유효하지 않습니다."
         return JSONResponse(
             status_code=422,
-            content={"error": {"code": "VALIDATION_ERROR", "message": "요청 값이 유효하지 않습니다."}},
+            content={
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": summary_msg,
+                    "details": details,
+                }
+            },
+        )
+
+    @app.exception_handler(ValueError)
+    async def value_error_handler(_request: Request, exc: ValueError) -> JSONResponse:
+        # FD-06 / R2-M06: 도메인 ValueError만 안전 반환하고 JSONDecodeError/UnicodeError/내부 파서 원문은 마스킹
+        import json as _json
+        import re as _re
+
+        msg = str(exc).strip()
+        is_internal_value_err = isinstance(exc, (_json.JSONDecodeError, UnicodeError)) or bool(
+            _re.search(
+                r"(invalid literal for|could not convert|values to unpack|invalid isoformat|expecting value|traceback|file \"|/[a-zA-Z0-9_.-]+/)",
+                msg,
+                _re.IGNORECASE,
+            )
+        )
+        safe_msg = (
+            "요청 값이 유효하지 않습니다."
+            if is_internal_value_err or not msg or "\n" in msg
+            else msg[:300]
+        )
+        return JSONResponse(
+            status_code=422,
+            content={"error": {"code": "VALIDATION_ERROR", "message": safe_msg}},
+        )
+
+    @app.exception_handler(LookupError)
+    async def lookup_error_handler(_request: Request, _exc: LookupError) -> JSONResponse:
+        # FD-06 / HIGH-10: LookupError / KeyError -> 404 (내부 키 미노출)
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"code": "NOT_FOUND", "message": "요청한 리소스를 찾을 수 없습니다."}},
+        )
+
+    @app.exception_handler(IntegrityError)
+    async def integrity_error_handler(_request: Request, _exc: IntegrityError) -> JSONResponse:
+        # FD-06 / HIGH-10: SQLAlchemy IntegrityError -> 409 (SQL 원문 미노출)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "CONFLICT",
+                    "message": "데이터 무결성 제약 또는 참조 충돌이 발생했습니다.",
+                }
+            },
         )
 
     @app.exception_handler(HTTPException)

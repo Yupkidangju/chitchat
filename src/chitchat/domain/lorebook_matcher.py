@@ -25,27 +25,19 @@ def match_lore_entries(
     max_entries: int = _DEFAULT_MAX_ENTRIES,
     max_tokens: int = _DEFAULT_MAX_TOKENS,
     scan_messages: int = _DEFAULT_SCAN_MESSAGES,
+    extra_scan_texts: list[str] | None = None,
 ) -> list[PromptBlock]:
-    """최근 메시지에서 로어북 키워드를 매칭하여 PromptBlock 리스트를 반환한다.
+    """최근 메시지 및 추가 컨텍스트(current_input, SceneState)에서 로어북 키워드를 매칭한다.
 
-    알고리즘 (spec.md §12.4):
-    1. recent_messages에서 마지막 scan_messages개를 결합하여 검색 텍스트를 만든다.
-    2. 각 활성 엔트리의 activation_keys를 casefold하여 검색 텍스트에 포함되는지 확인한다.
-    3. 매칭된 엔트리를 priority 내림차순 → title 오름차순으로 정렬한다.
-    4. 최대 max_entries개까지 선택하되, 누적 토큰이 max_tokens를 초과하면 중단한다.
-
-    Args:
-        entries: 전체 LoreEntry 리스트 (활성/비활성 포함).
-        recent_messages: 최근 메시지 텍스트 리스트 (오래된 것부터).
-        max_entries: 최대 선택 엔트리 수.
-        max_tokens: 최대 누적 토큰 수.
-        scan_messages: 스캔할 최근 메시지 수.
-
-    Returns:
-        매칭된 PromptBlock 리스트.
+    FD-05 (HIGH-05):
+    - max_tokens 초과 시 break가 아닌 continue로 하위 작은 엔트리도 수용한다.
+    - extra_scan_texts로 current_input과 SceneState 텍스트를 윈도우 손실 없이 함께 스캔한다.
+    - 매칭된 블록 본문에 entry.title을 포함한다.
     """
-    # 1. 검색 텍스트 생성: 마지막 scan_messages개 결합 후 casefold
-    scan_texts = recent_messages[-scan_messages:]
+    # 1. 검색 텍스트 생성: 마지막 scan_messages개 + extra_scan_texts 결합 후 casefold
+    scan_texts = list(recent_messages[-scan_messages:]) if scan_messages > 0 else []
+    if extra_scan_texts:
+        scan_texts.extend(text for text in extra_scan_texts if text)
     search_text = " ".join(scan_texts).casefold()
 
     if not search_text.strip():
@@ -64,20 +56,21 @@ def match_lore_entries(
                 break
 
     # 3. priority 내림차순 → title 오름차순 정렬
-    matched.sort(key=lambda e: (-e.priority, e.title))
+    matched.sort(key=lambda e: (-e.priority, e.title.casefold()))
 
-    # 4. max_entries, max_tokens 제한 적용
+    # 4. max_entries, max_tokens 제한 적용 (초과 항목은 continue로 건너뜀)
     result: list[PromptBlock] = []
     total_tokens = 0
     for entry in matched:
         if len(result) >= max_entries:
             break
-        tokens = estimate_tokens(entry.content)
+        block_text = f"[{entry.title}] {entry.content}"
+        tokens = estimate_tokens(block_text)
         if total_tokens + tokens > max_tokens:
-            break
+            continue
         result.append(PromptBlock.create(
             kind="lorebook",
-            content=entry.content,
+            content=block_text,
             source_id=entry.id,
         ))
         total_tokens += tokens
