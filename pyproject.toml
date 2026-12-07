@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chitchat"
-version = "1.3.0"
+version = "1.3.1"
 description = "VibeSmith-powered dynamic persona AI roleplay chat platform"
 requires-python = ">=3.12"
 dependencies = [
@@ -43,6 +43,7 @@ target-version = "py312"
 exclude = [".agents/", ".venv/", "alembic/versions/", "frontend/", "output/", "build/"]
 
 [tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 ignore = ["E701", "E702"]
 
 [tool.mypy]

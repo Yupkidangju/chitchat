@@ -157,15 +157,15 @@ class TestSC10_BuildReady:
             importlib.import_module(mod)
 
     def test_pyproject_version(self) -> None:
-        """pyproject.toml의 버전이 chitchat.__version__과 일치하는 1.3.0인지 확인한다."""
+        """pyproject.toml의 버전이 chitchat.__version__과 일치하는 1.3.1인지 확인한다."""
         import tomllib
         from pathlib import Path
         from chitchat import __version__
         toml_path = Path(__file__).parent.parent / "pyproject.toml"
         with open(toml_path, "rb") as f:
             data = tomllib.load(f)
-        assert data["project"]["version"] == "1.3.0"
-        assert __version__ == "1.3.0"
+        assert data["project"]["version"] == "1.3.1"
+        assert __version__ == "1.3.1"
 
     def test_required_docs_exist(self) -> None:
         """필수 문서 파일이 존재하는지 확인한다."""

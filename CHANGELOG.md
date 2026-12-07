@@ -9,6 +9,12 @@
 
 ## [Unreleased]
 
+## [v1.3.1] - 2026-12-07
+
+### 수정됨
+
+- **CI Ruff 린트 규칙 명시 및 Windows 빌드 UTF-8 환경 고정**: `pyproject.toml` `[tool.ruff.lint]`에 `select = ["E4", "E7", "E9", "F"]`를 명시해 최신 CI Ruff(`0.17.6+`)에서 기본 규칙 변경으로 인한 실패(292건)를 해소하고, `.github/workflows/release.yml` `build` 잡에 `PYTHONUTF8=1`·`PYTHONIOENCODING=utf-8`을 설정해 Windows 러너(`cp1252`)의 `scripts/build.py` 출력 인코딩 오류를 예방했다.
+
 ## [v1.3.0] - 2026-12-07
 
 ### 추가됨
