@@ -76,13 +76,13 @@ class KeyStore:
                     import fcntl
                     # lock_path가 없었으면 생성 후 chmod_private
                     is_new = not lock_path.exists()
-                    lock_file = open(lock_path, "w")
+                    lock_file = open(lock_path, "w", encoding="utf-8")
                     if is_new:
                         KeyStore._chmod_private(lock_path, 0o600)
                     fcntl.flock(lock_file, fcntl.LOCK_EX)
                 elif os.name == "nt":
                     import msvcrt
-                    lock_file = open(lock_path, "w")
+                    lock_file = open(lock_path, "w", encoding="utf-8")
                     # Non-blocking lock을 루프로 5초간 대기하여 획득 시도
                     start_time = time.time()
                     locked = False

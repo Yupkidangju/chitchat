@@ -71,8 +71,8 @@ def run_migrations(db_path: Path) -> None:
     [v1.0.0] SQLAlchemy Engine 대신 db_path를 받아서 SQLite 잠금 데드락을 방지한다.
     inspect는 sqlite3 stdlib으로 수행하여 SQLAlchemy pool과 완전히 독립시킨다.
     """
-    if not _ALEMBIC_INI.exists():
-        logger.warning("alembic.ini를 찾을 수 없음: %s. 마이그레이션을 건너뜀.", _ALEMBIC_INI)
+    if not _ALEMBIC_DIR.exists():
+        logger.warning("alembic 디렉터리를 찾을 수 없음: %s. 마이그레이션을 건너뜀.", _ALEMBIC_DIR)
         return
 
     # [v1.0.0] 프로그래밍 방식 호출 표시 — env.py에서 fileConfig를 건너뛰게 한다
@@ -130,7 +130,8 @@ def run_migrations(db_path: Path) -> None:
     finally:
         conn.close()
 
-    alembic_cfg = Config(str(_ALEMBIC_INI))
+    # 프로그래밍 방식 Config()를 사용하여 OS 기본 로케일(cp949 등)의 alembic.ini 파싱을 회피한다.
+    alembic_cfg = Config()
     alembic_cfg.set_main_option("sqlalchemy.url", url)
     alembic_cfg.set_main_option("script_location", str(_ALEMBIC_DIR))
 

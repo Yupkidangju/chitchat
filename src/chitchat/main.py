@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import multiprocessing
 import os
 import socket
@@ -82,9 +83,19 @@ def _configure_startup_options() -> None:
             _PORT_FALLBACK_FROM = 8000
 
 
+def _configure_windows_console() -> None:
+    """Windows cmd/PowerShell 환경에서 VT100 ANSI 색상과 UTF-8 콘솔 출력을 활성화한다."""
+    if os.name == "nt":
+        os.system("")
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 if __name__ == "__main__":
     # [v1.0.0] PyInstaller 패키징 시 Windows에서 무한 프로세스 생성 방지
     multiprocessing.freeze_support()
+    _configure_windows_console()
     # app.py가 모듈 임포트 시 AppSettings()를 평가하므로 그 전에 CHITCHAT_PORT를 확정한다.
     _configure_startup_options()
 
@@ -131,7 +142,7 @@ def main() -> None:
     if _PORT_FALLBACK_FROM is not None:
         print(f"\n  △ 포트 {_PORT_FALLBACK_FROM}이(가) 이미 사용 중이어서 포트 {port}번으로 시작합니다.")
 
-    print(f"\n  💬 chitchat v{__version__} — http://localhost:{port}\n")
+    print(f"\n  [chitchat] v{__version__} — http://localhost:{port}\n")
 
     # 브라우저 자동 오픈 (별도 스레드로 Uvicorn 시작 차단 방지)
     if _OPEN_BROWSER:

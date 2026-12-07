@@ -133,6 +133,79 @@ jobs:
         shell: cmd
         run: .venv\Scripts\python.exe scripts/build.py --skip-tests --clean --zip
 
+      - name: Smoke test packaged binary (Unix)
+        if: runner.os != 'Windows'
+        env:
+          PYTHONUTF8: ""
+          PYTHONIOENCODING: ""
+        run: |
+          .venv/bin/python - <<'PY'
+          import json, os, subprocess, tempfile, time, urllib.request
+          from pathlib import Path
+          from chitchat import __version__
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          exe = Path("output/chitchat/chitchat")
+          with tempfile.TemporaryDirectory() as td:
+              env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+              env["CHITCHAT_APP_DATA_DIR"] = td
+              proc = subprocess.Popen([str(exe), "--port", "8129", "--no-browser"], env=env)
+              try:
+                  for _ in range(40):
+                      try:
+                          with opener.open("http://127.0.0.1:8129/api/health", timeout=1) as r:
+                              data = json.loads(r.read().decode("utf-8"))
+                              assert r.status == 200 and data["version"] == __version__, data
+                              print("UNIX_BINARY_SMOKE_OK:", data)
+                              break
+                      except Exception:
+                          if proc.poll() is not None:
+                              raise RuntimeError(f"Packaged binary exited early with {proc.returncode}")
+                          time.sleep(0.5)
+                  else:
+                      raise RuntimeError("Packaged binary health check timed out")
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=10)
+          PY
+
+      - name: Smoke test packaged binary without PYTHONUTF8 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHONUTF8: ""
+          PYTHONIOENCODING: ""
+        run: |
+          @'
+          import json, os, subprocess, tempfile, time, urllib.request
+          from pathlib import Path
+          from chitchat import __version__
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          exe = Path("output/chitchat/chitchat.exe")
+          with tempfile.TemporaryDirectory() as td:
+              env = {k: v for k, v in os.environ.items() if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+              env["CHITCHAT_APP_DATA_DIR"] = td
+              proc = subprocess.Popen([str(exe), "--port", "8129", "--no-browser"], env=env)
+              try:
+                  for _ in range(40):
+                      try:
+                          with opener.open("http://127.0.0.1:8129/api/health", timeout=1) as r:
+                              data = json.loads(r.read().decode("utf-8"))
+                              assert r.status == 200 and data["version"] == __version__, data
+                              print("WINDOWS_BINARY_SMOKE_OK:", data)
+                              break
+                      except Exception:
+                          if proc.poll() is not None:
+                              raise RuntimeError(f"Packaged binary exited early with {proc.returncode}")
+                          time.sleep(0.5)
+                  else:
+                      raise RuntimeError("Packaged binary health check timed out")
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=10)
+          '@ | .venv\Scripts\python.exe -
+
       - name: Upload build archive artifact
         uses: actions/upload-artifact@v4
         with:

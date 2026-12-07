@@ -332,3 +332,28 @@ class TestMigrationScenarios:
         with pytest.raises(RuntimeError, match="injected"):
             run_migrations(db_path)
         assert db_path.read_bytes() == before
+
+    def test_alembic_ini_is_ascii_and_cp949_readable(self) -> None:
+        """alembic.ini가 순수 ASCII여서 한글 Windows cp949 ConfigParser로도 오류 없이 읽히는지 검증한다."""
+        import configparser
+
+        ini_path = Path(__file__).resolve().parent.parent / "alembic.ini"
+        raw = ini_path.read_bytes()
+        raw.decode("ascii")
+        parser = configparser.ConfigParser()
+        with ini_path.open("r", encoding="cp949") as fh:
+            parser.read_file(fh)
+        assert parser.get("alembic", "script_location") == "alembic"
+
+    def test_run_migrations_skips_ini_file_parsing(
+        self, tmp_db: tuple, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """run_migrations()가 alembic.ini를 디스크에서 파싱하지 않고도 정상 마이그레이션되는지 검증한다."""
+        db_path, make_engine = tmp_db
+        monkeypatch.setattr(migration_module, "_ALEMBIC_INI", db_path.parent / "nonexistent.ini")
+        run_migrations(db_path)
+
+        engine = make_engine()
+        tables = set(inspect(engine).get_table_names())
+        assert {"ai_personas", "chat_messages", "turn_results", "alembic_version"}.issubset(tables)
+        engine.dispose()

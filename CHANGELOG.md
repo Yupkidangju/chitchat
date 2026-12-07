@@ -9,6 +9,17 @@
 
 ## [Unreleased]
 
+## [v1.3.2] - 2026-12-07
+
+### 수정됨
+
+- **한글 Windows `cp949` 기동 크래시(`UnicodeDecodeError`) 해결**:
+  - `alembic.ini`의 UTF-8 한글 주석을 순수 ASCII로 교체해 `cp949`/`cp1252` 환경에서도 파싱 가능하게 수정했다.
+  - `src/chitchat/db/migrations.py`가 `Config(str(_ALEMBIC_INI))` 대신 프로그래밍 방식 `Config()`를 사용해 런타임에서 OS 기본 로케일로 `alembic.ini`를 읽지 않도록 원천 차단했다.
+  - `chitchat.spec` PyInstaller 옵션에 `[("X utf8", None, "OPTION")]`을 추가해 바이너리 자체에 Python UTF-8 Mode(`-X utf8`)를 내장했다.
+  - `src/chitchat/main.py`에 Windows `cmd` VT100 ANSI 색상 활성화(`os.system("")`)·UTF-8 stdout/stderr 재설정·ASCII 안전 배너를 적용하고, `src/chitchat/secrets/key_store.py` 락 파일 오픈에 `encoding="utf-8"`을 명시했다.
+  - `tests/test_migrations.py`에 `alembic.ini` `cp949` 파싱·INI 우회 마이그레이션 회귀 테스트를 추가하고, `.github/workflows/release.yml`에 패키징 바이너리 기동 스모크 검증을 추가했다.
+
 ## [v1.3.1] - 2026-12-07
 
 ### 수정됨
