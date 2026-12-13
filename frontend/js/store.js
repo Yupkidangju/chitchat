@@ -11,6 +11,7 @@ const _state = {
   fontSize: 'medium',
   defaultProviderId: '',
   vibeOutputLanguage: 'ko',
+  hasProviders: null,
 };
 
 const _subscribers = {};

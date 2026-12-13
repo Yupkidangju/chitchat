@@ -341,9 +341,48 @@ try {
     return { sysLocked, inputLocked, optionalUnlocked, hasResetBtn };
   })()`);
 
-  // 9. CRIT-06 + R2-M08: Providers 실편집 PUT 저장 검증 + Models/ChatProfiles 편집 버튼 확인
+  // 9. CRIT-06 + R2-M08 + P0~P2: Providers 동적 폼(Gemini/OpenRouter/LM Studio) + 실편집 PUT + Models 구조화 폼/검색/새로고침 + ChatProfiles 편집 확인
   await evaluate(`document.querySelector('#settings-panel [data-page="providers"]').click()`);
   await sleep(150);
+  checks.providerDynamicForm = await evaluate(`(async () => {
+    document.getElementById('btn-add-provider').click();
+    await new Promise(r => setTimeout(r, 80));
+    const kind = document.getElementById('pf-kind');
+    const baseGroup = document.getElementById('pf-baseurl-group');
+    const baseInput = document.getElementById('pf-baseurl');
+    const keyInput = document.getElementById('pf-apikey');
+    const geminiNotice = document.getElementById('pf-gemini-notice');
+    const enabledCheck = document.getElementById('pf-enabled');
+
+    // Gemini default
+    const geminiOk = kind.value === 'gemini'
+      && baseGroup.style.display === 'none'
+      && geminiNotice.style.display === 'block'
+      && keyInput.required === true
+      && keyInput.placeholder.includes('AIza');
+
+    // Switch to OpenRouter
+    kind.value = 'openrouter';
+    kind.dispatchEvent(new Event('change'));
+    const openrouterOk = baseGroup.style.display === 'block'
+      && baseInput.readOnly === true
+      && baseInput.value === 'https://openrouter.ai/api/v1'
+      && keyInput.required === true
+      && keyInput.placeholder.includes('sk-or');
+
+    // Switch to LM Studio
+    kind.value = 'lm_studio';
+    kind.dispatchEvent(new Event('change'));
+    const lmStudioOk = baseGroup.style.display === 'block'
+      && baseInput.readOnly === false
+      && baseInput.placeholder.includes('localhost:1234')
+      && keyInput.required === false;
+
+    const hasEnabledToggle = Boolean(enabledCheck && enabledCheck.checked === true);
+    document.querySelector('[data-action="closeProviderForm"]').click();
+    await new Promise(r => setTimeout(r, 50));
+    return { geminiOk, openrouterOk, lmStudioOk, hasEnabledToggle };
+  })()`);
   const providerEditResult = await evaluate(`(async () => {
     const targetId = ${JSON.stringify(sessionInfo.provId)};
     const btn = [...document.querySelectorAll('[data-action="editProvider"]')].find(el => el.dataset.id === targetId);
@@ -360,7 +399,30 @@ try {
   })()`);
   await evaluate(`document.querySelector('#settings-panel [data-page="models"]').click()`);
   await sleep(150);
-  const hasModelEdit = await evaluate(`document.querySelector('[data-action="editModelProfile"]') !== null`);
+  const modelUiResult = await evaluate(`(async () => {
+    const editBtn = [...document.querySelectorAll('[data-action="editModelProfile"]')].find(el => el.dataset.id === ${JSON.stringify(sessionInfo.modelId)});
+    if (!editBtn) return { hasModelEdit: false, hasRefreshBtn: false, hasSearch: false, hasStructuredParams: false, jsonToggleSyncs: false };
+    editBtn.click();
+    await new Promise(r => setTimeout(r, 180));
+    const hasRefreshBtn = document.getElementById('btn-mp-refresh-models') !== null;
+    const hasSearch = document.getElementById('mp-model-search')?.style.display !== 'none';
+    const tempInput = document.querySelector('.mp-param-input[data-param-key="temperature"]');
+    const hasStructuredParams = tempInput !== null;
+    let jsonToggleSyncs = false;
+    if (tempInput) {
+      tempInput.value = '0.65';
+      tempInput.dispatchEvent(new Event('input', { bubbles: true }));
+      const toggle = document.getElementById('mp-json-toggle');
+      toggle.checked = true;
+      toggle.dispatchEvent(new Event('change'));
+      jsonToggleSyncs = document.getElementById('mp-settings').value.includes('0.65');
+    }
+    document.querySelector('#model-form-modal [data-action="closeModal"]').click();
+    await new Promise(r => setTimeout(r, 50));
+    return { hasModelEdit: true, hasRefreshBtn, hasSearch, hasStructuredParams, jsonToggleSyncs };
+  })()`);
+  const hasModelEdit = modelUiResult.hasModelEdit;
+  checks.modelProfileUx = modelUiResult;
   await evaluate(`document.querySelector('#settings-panel [data-page="chat-profiles"]').click()`);
   await sleep(150);
   const hasChatProfileEdit = await evaluate(`document.querySelector('[data-action="editChatProfile"]') !== null`);
@@ -566,6 +628,14 @@ try {
     && checks.editButtonsPresent.providerPutSaved
     && checks.editButtonsPresent.hasModelEdit
     && checks.editButtonsPresent.hasChatProfileEdit
+    && checks.providerDynamicForm.geminiOk
+    && checks.providerDynamicForm.openrouterOk
+    && checks.providerDynamicForm.lmStudioOk
+    && checks.providerDynamicForm.hasEnabledToggle
+    && checks.modelProfileUx.hasRefreshBtn
+    && checks.modelProfileUx.hasSearch
+    && checks.modelProfileUx.hasStructuredParams
+    && checks.modelProfileUx.jsonToggleSyncs
     && checks.fontSizeBinding.largeSize === '17px'
     && checks.fontSizeBinding.mediumSize === '15px'
     && checks.wsPreservedAcrossSettingsPanel.wsBefore.connected

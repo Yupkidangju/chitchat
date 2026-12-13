@@ -447,9 +447,15 @@ class PostTurnAnalyzer:
                 session_id, user_msg_id, assistant_msg_id, user_text, assistant_text,
                 current_scene, dynamic_states, turn_number, "No provider/model config available"
             )
+        # PROV-H09: 비활성화된 공급자 후처리 차단
+        if not prov.enabled:
+            return self._fallback_result(
+                session_id, user_msg_id, assistant_msg_id, user_text, assistant_text,
+                current_scene, dynamic_states, turn_number, "Provider disabled"
+            )
 
         api_key: str | None = None
-        if prov.provider_kind != "lm_studio" and prov.secret_ref:
+        if prov.secret_ref:
             try:
                 api_key = self._key_store.get_key(prov.id, prov.provider_kind)
             except Exception as e:
@@ -484,20 +490,39 @@ class PostTurnAnalyzer:
         )
         use_json_mode = bool(capability and capability.supports_json_mode)
 
-        # R2-M03: 모델 capability의 supported_parameters 및 max_output_tokens 제약 준수
-        supported_params: set[str] = set()
-        if capability and capability.supported_parameters_json:
-            try:
-                parsed_params = json.loads(capability.supported_parameters_json)
-                if isinstance(parsed_params, list):
-                    supported_params = {str(p) for p in parsed_params if isinstance(p, str)}
-            except (json.JSONDecodeError, TypeError):
-                supported_params = set()
-        analyzer_max_out = 2048
+        # R2-M03 / PROV-C03: 모델 capability 및 Gemini Thinking 모델 출력 상한/ThinkingConfig 적용
+        supported_params: set[str] | None = None
+        is_thinking_model = False
+        if capability:
+            if capability.supported_parameters_json:
+                try:
+                    parsed_params = json.loads(capability.supported_parameters_json)
+                    if isinstance(parsed_params, list):
+                        supported_params = {str(p) for p in parsed_params if isinstance(p, str)}
+                except (json.JSONDecodeError, TypeError):
+                    supported_params = None
+            if capability.raw_json:
+                try:
+                    raw_meta = json.loads(capability.raw_json)
+                    if isinstance(raw_meta, dict) and raw_meta.get("thinking") is True:
+                        is_thinking_model = True
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+        mid_lower = mp.model_id.casefold()
+        thinking_budget: int | None = None
+        if prov.provider_kind == "gemini":
+            if mid_lower.startswith(("gemini-2.5", "gemini-3")):
+                is_thinking_model = True
+            if mid_lower.startswith("gemini-2.5-flash"):
+                thinking_budget = 0
+
+        # Thinking 모델은 사고 토큰 고갈 방지를 위해 최소 4096 출력 상한 확보 (capability 상한으로 클램핑)
+        analyzer_max_out = 4096 if (is_thinking_model and thinking_budget is None) else 2048
         if capability and capability.max_output_tokens is not None:
-            analyzer_max_out = max(1, min(2048, capability.max_output_tokens))
+            analyzer_max_out = max(1, min(analyzer_max_out, capability.max_output_tokens))
         analyzer_temp: float | None = 0.1
-        if supported_params and "temperature" not in supported_params:
+        if supported_params is not None and "temperature" not in supported_params:
             analyzer_temp = None
 
         request = ChatCompletionRequest(
@@ -515,29 +540,30 @@ class PostTurnAnalyzer:
                 max_output_tokens=analyzer_max_out,
             ),
             json_mode=use_json_mode,
+            thinking_budget=thinking_budget,
         )
 
+        analyzer_timeout = min(max(30, int(prov.timeout_seconds or 30)), 120)
         profile_data = ProviderProfileData(
             id=prov.id,
             name=prov.name,
             provider_kind=prov.provider_kind,  # type: ignore[arg-type]
             base_url=prov.base_url,
             secret_ref=prov.secret_ref,
-            timeout_seconds=30,  # P19.1.7 분석 timeout 30초 강제
+            timeout_seconds=analyzer_timeout,
         )
 
         try:
             adapter = self._providers.get(prov.provider_kind)
             response_text = ""
             stream = adapter.stream_chat(profile_data, request, api_key)
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(analyzer_timeout):
                 try:
                     async for chunk in stream:
-                        response_text += chunk.delta
-                        if len(response_text.encode("utf-8")) > 256 * 1024:
-                            raise ValueError("후처리 Provider 출력이 256 KiB 상한을 초과했습니다.")
-                        if chunk.finish_reason:
-                            break
+                        if chunk.delta:
+                            response_text += chunk.delta
+                            if len(response_text.encode("utf-8")) > 256 * 1024:
+                                raise ValueError("후처리 Provider 출력이 256 KiB 상한을 초과했습니다.")
                 finally:
                     close = getattr(stream, "aclose", None)
                     if close is not None:

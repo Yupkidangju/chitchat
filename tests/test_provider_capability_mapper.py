@@ -39,11 +39,13 @@ class TestGeminiMapper:
         assert cap.supports_streaming is True
         assert cap.supports_system_prompt is True
         assert cap.supports_json_mode is True
-        # Gemini는 모든 8종 파라미터를 지원한다
+        # PROV-H05: Gemini 2.5/3.x에서 400을 유발하는 presence/frequency penalty 제외 6종 지원
         assert "temperature" in cap.supported_parameters
         assert "top_k" in cap.supported_parameters
         assert "seed" in cap.supported_parameters
-        assert len(cap.supported_parameters) == 8
+        assert "presence_penalty" not in cap.supported_parameters
+        assert "frequency_penalty" not in cap.supported_parameters
+        assert len(cap.supported_parameters) == 6
 
     def test_gemini_model_id_prefix_stripped(self) -> None:
         """models/ 접두사가 제거되는지 확인한다."""

@@ -1159,6 +1159,51 @@ select.input {
   border-color: var(--border-strong);
 }
 
+.provider-card.disabled-provider {
+  opacity: 0.65;
+  background: var(--bg-tertiary);
+}
+
+.mp-model-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.capability-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.mp-param-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.mp-param-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mp-param-field label {
+  margin-bottom: 0;
+}
+
+.empty-shortcuts {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
 .provider-info,
 .profile-info {
   display: flex;

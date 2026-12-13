@@ -29,7 +29,7 @@ class DummyProv:
     id = "prov_test"
     name = "test_provider"
     provider_kind = "gemini"
-    base_url = "http://test"
+    base_url = None
     secret_ref = "test_ref"
     enabled = True
     timeout_seconds = 30

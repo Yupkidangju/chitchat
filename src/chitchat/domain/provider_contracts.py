@@ -144,6 +144,8 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatCompletionMessage]
     stream: bool = True
     json_mode: bool = False
+    # PROV-C03: Gemini 2.5/3.x ThinkingConfig 예산 제어 (None이면 모델 기본값)
+    thinking_budget: int | None = Field(default=None, ge=0, le=32768)
 
 
 class ChatStreamChunk(BaseModel):

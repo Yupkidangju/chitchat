@@ -119,6 +119,11 @@ def run_migrations(db_path: Path) -> None:
                         stamp_target = "e83b7c2d4f10"
                         if "pre_scene_blob" in _columns(conn, "turn_results"):
                             stamp_target = "f94c1a7b3e20"
+                            if (
+                                "ix_model_profiles_provider_profile" in _index_names(conn, "model_profiles")
+                                and "ix_chat_profiles_model_profile" in _index_names(conn, "chat_profiles")
+                            ):
+                                stamp_target = "0b4d8e2f6a11"
             elif has_turn:
                 stamp_target = "a1c6a13881f4"
             elif has_dynamic:

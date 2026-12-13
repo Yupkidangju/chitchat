@@ -134,7 +134,17 @@ class OpenRouterProvider:
                 resp.raise_for_status()
                 data = resp.json().get("data", [])
 
-            capabilities = [map_openrouter_model(m) for m in data]
+            # PROV-H02: architecture.output_modalities에 "text"가 없는 비채팅 모델 제외
+            capabilities: list[ModelCapability] = []
+            for m in data:
+                if not isinstance(m, dict):
+                    continue
+                arch = m.get("architecture")
+                if isinstance(arch, dict):
+                    out_mods = arch.get("output_modalities")
+                    if isinstance(out_mods, list) and out_mods and "text" not in out_mods:
+                        continue
+                capabilities.append(map_openrouter_model(m))
             logger.info("OpenRouter 모델 %d개 조회 완료.", len(capabilities))
             return capabilities
 
@@ -246,9 +256,9 @@ class OpenRouterProvider:
                 ) as resp:
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
-                        if not line.startswith("data: "):
+                        if not line.startswith("data:"):
                             continue
-                        data_str = line[len("data: "):]
+                        data_str = line[5:].lstrip()
                         if data_str.strip() == "[DONE]":
                             break
 
@@ -256,6 +266,23 @@ class OpenRouterProvider:
                             data = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+
+                        # PROV-H06: SSE 미드-스트림 error 객체 감지 시 즉시 예외 전파
+                        err_obj = data.get("error")
+                        if err_obj:
+                            if isinstance(err_obj, dict):
+                                raw_code = err_obj.get("code")
+                                status_code = raw_code if isinstance(raw_code, int) else None
+                                msg = str(err_obj.get("message") or err_obj)[:240]
+                                raise ProviderApiError(
+                                    f"OpenRouter 스트리밍 오류: {msg}",
+                                    provider_kind="openrouter",
+                                    status_code=status_code,
+                                )
+                            raise ProviderStreamError(
+                                f"OpenRouter 스트리밍 오류: {str(err_obj)[:240]}",
+                                provider_kind="openrouter",
+                            )
 
                         choices = data.get("choices") or []
                         usage = data.get("usage")
@@ -274,6 +301,11 @@ class OpenRouterProvider:
                         delta = choice.get("delta") or {}
                         content = delta.get("content", "")
                         finish_reason = choice.get("finish_reason")
+                        if finish_reason == "error":
+                            raise ProviderStreamError(
+                                "OpenRouter 스트리밍 도중 공급자 오류가 발생했습니다.",
+                                provider_kind="openrouter",
+                            )
 
                         yield ChatStreamChunk(
                             delta=content or "",
@@ -282,6 +314,8 @@ class OpenRouterProvider:
                             raw=data,
                         )
 
+        except (ProviderApiError, ProviderConnectionError, ProviderStreamError):
+            raise
         except httpx.HTTPStatusError as e:
             # R2-H06: HTTP 상태코드와 안전하게 요약된 에러 메시지를 담은 ProviderApiError 전파
             summary = await _summarize_http_error(e.response)

@@ -278,10 +278,11 @@ class TestProviderReferentialIntegrity:
         prov_svc = ProviderService(repos, mock_registry, mock_key_store)
         prof_svc = ProfileService(repos)
 
-        # Provider 생성
+        # Provider 생성 (PROV-H08: Gemini 신규 생성 시 API Key 필수)
+        mock_key_store.set_key.return_value = "chitchat:prov_test"
         prov = prov_svc.save_provider(
             name="테스트Gemini", provider_kind="gemini",
-            api_key=None, timeout_seconds=30,
+            api_key="test-key", timeout_seconds=30,
         )
         repos.model_cache.upsert(ModelCacheRow(
             id="mc_provider_ref", provider_profile_id=prov.id, model_id="test-model",

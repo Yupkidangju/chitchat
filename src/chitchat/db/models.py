@@ -88,6 +88,10 @@ class ModelCacheRow(Base):
 class ModelProfileRow(Base):
     """모델 파라미터 설정 프로필 테이블. spec.md §9.1 model_profiles."""
     __tablename__ = "model_profiles"
+    # PROV-M07: provider_profile_id FK 조회 인덱스 보강
+    __table_args__ = (
+        Index("ix_model_profiles_provider_profile", "provider_profile_id"),
+    )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
@@ -228,6 +232,10 @@ class WorldEntryRow(Base):
 class ChatProfileRow(Base):
     """채팅 프로필 테이블. spec.md §9.1 chat_profiles."""
     __tablename__ = "chat_profiles"
+    # PROV-M07: model_profile_id FK 조회 인덱스 보강
+    __table_args__ = (
+        Index("ix_chat_profiles_model_profile", "model_profile_id"),
+    )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)

@@ -144,7 +144,7 @@ export async function renderChat(container, { signal } = {}, { appVersion = '', 
   `;
 
   const versionEl = container.querySelector('.app-version');
-  if (versionEl) versionEl.textContent = appVersion || 'v1.2';
+  if (versionEl) versionEl.textContent = appVersion || 'v1.4.0';
 
   syncThemeToggleButton(getState('theme'));
   const unsubTheme = subscribe('theme', (nextTheme) => syncThemeToggleButton(nextTheme));

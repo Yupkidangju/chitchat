@@ -21,15 +21,21 @@ from chitchat.domain.provider_contracts import (
 
 logger = logging.getLogger(__name__)
 
-# --- Gemini 매핑 (spec.md §10.1) ---
-# Gemini는 모든 기본 파라미터를 지원한다.
+
+def _positive_int_or_none(value: Any) -> int | None:
+    """PROV-H02: <= 0·None·bool·비정수 토큰 한도를 None으로 안전 정규화한다."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
+# --- Gemini 매핑 (spec.md §10.1 / PROV-H05) ---
+# Gemini 2.5/3.x에서 400을 유발하는 presence_penalty/frequency_penalty는 기본 지원에서 제외한다.
 _GEMINI_DEFAULT_PARAMS: set[ParameterName] = {
     "temperature",
     "top_p",
     "top_k",
     "max_output_tokens",
-    "presence_penalty",
-    "frequency_penalty",
     "seed",
     "stop",
 }
@@ -49,21 +55,26 @@ def map_gemini_model(raw: dict[str, Any]) -> ModelCapability:
         정규화된 ModelCapability.
     """
     # Gemini 모델 이름에서 "models/" 접두사를 제거한다
-    model_id = raw.get("name", "")
+    model_id = str(raw.get("name") or "")
     if model_id.startswith("models/"):
         model_id = model_id[len("models/"):]
 
-    display_name = raw.get("display_name", model_id)
+    raw_display = raw.get("display_name")
+    display_name = (raw_display.strip() if isinstance(raw_display, str) else "") or model_id
 
-    # FD-12: null 안전 정규화 및 최신 Gemini(1.5/2.x/3.x) generateContent 모델 JSON 모드 지원 감지
+    # PROV-C01/H02: supported_actions 우선 참조 + gemini-3-*/latest JSON 모드 판정 + <=0 정규화
     mime_types = raw.get("supported_response_mime_types") or []
-    gen_methods = raw.get("supported_generation_methods") or []
+    actions = raw.get("supported_actions") or raw.get("supported_generation_methods") or []
+    mid_lower = model_id.casefold()
     supports_json_mode = (
         raw.get("supports_json_mode") is True
         or "application/json" in mime_types
         or (
-            "generateContent" in gen_methods
-            and model_id.startswith(("gemini-1.5", "gemini-2.", "gemini-3."))
+            "generateContent" in actions
+            and (
+                mid_lower.startswith(("gemini-1.5", "gemini-2.", "gemini-3.", "gemini-3-"))
+                or mid_lower.startswith(("gemini-flash-latest", "gemini-pro-latest"))
+            )
         )
     )
 
@@ -71,8 +82,8 @@ def map_gemini_model(raw: dict[str, Any]) -> ModelCapability:
         provider_kind="gemini",
         model_id=model_id,
         display_name=display_name,
-        context_window_tokens=raw.get("input_token_limit"),
-        max_output_tokens=raw.get("output_token_limit"),
+        context_window_tokens=_positive_int_or_none(raw.get("input_token_limit")),
+        max_output_tokens=_positive_int_or_none(raw.get("output_token_limit")),
         supported_parameters=_GEMINI_DEFAULT_PARAMS.copy(),
         supports_streaming=True,
         supports_system_prompt=True,
@@ -110,8 +121,9 @@ def map_openrouter_model(raw: dict[str, Any]) -> ModelCapability:
     Returns:
         정규화된 ModelCapability.
     """
-    model_id = raw.get("id", "")
-    display_name = raw.get("name", model_id)
+    model_id = str(raw.get("id") or "")
+    raw_name = raw.get("name")
+    display_name = (raw_name.strip() if isinstance(raw_name, str) else "") or model_id
 
     # supported_parameters에서 ParameterName 집합 추출 (FD-12: null 안전 처리)
     raw_params = raw.get("supported_parameters") or []
@@ -120,15 +132,19 @@ def map_openrouter_model(raw: dict[str, Any]) -> ModelCapability:
         if p in _OPENROUTER_PARAM_MAP:
             supported.add(_OPENROUTER_PARAM_MAP[p])
 
-    # top_provider에서 max_completion_tokens 추출
+    # top_provider에서 max_completion_tokens 및 context_length 폴백 추출 (PROV-H02: <= 0 -> None)
     top_provider = raw.get("top_provider") or {}
-    max_output = top_provider.get("max_completion_tokens")
+    context_window = (
+        _positive_int_or_none(raw.get("context_length"))
+        or _positive_int_or_none(top_provider.get("context_length"))
+    )
+    max_output = _positive_int_or_none(top_provider.get("max_completion_tokens"))
 
     return ModelCapability(
         provider_kind="openrouter",
         model_id=model_id,
         display_name=display_name,
-        context_window_tokens=raw.get("context_length"),
+        context_window_tokens=context_window,
         max_output_tokens=max_output,
         supported_parameters=supported,
         supports_streaming=True,
@@ -168,15 +184,21 @@ def map_lmstudio_model(raw: dict[str, Any]) -> ModelCapability:
     Returns:
         정규화된 ModelCapability.
     """
-    model_id = raw.get("id", "")
+    model_id = str(raw.get("id") or "")
+    raw_display = raw.get("display_name")
+    display_name = (raw_display.strip() if isinstance(raw_display, str) else "") or model_id
+    # PROV-M02: LM Studio 네이티브 /api/v0/models의 loaded_context_length / max_context_length 반영
+    context_window = (
+        _positive_int_or_none(raw.get("loaded_context_length"))
+        or _positive_int_or_none(raw.get("max_context_length"))
+    )
 
     return ModelCapability(
         provider_kind="lm_studio",
         model_id=model_id,
-        display_name=model_id,
-        # LM Studio는 token limit을 제공하지 않음 → None
-        # Service 계층에서 기본값 8192/2048을 적용한다.
-        context_window_tokens=None,
+        display_name=display_name,
+        # /v1/models 폴백 시 None → Service 계층에서 기본값 8192/2048을 적용한다.
+        context_window_tokens=context_window,
         max_output_tokens=None,
         supported_parameters=_LMSTUDIO_DEFAULT_PARAMS.copy(),
         supports_streaming=True,

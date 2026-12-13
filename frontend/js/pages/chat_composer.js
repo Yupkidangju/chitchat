@@ -92,6 +92,55 @@ function setWsStatus(state, label) {
   if (text) text.textContent = label;
 }
 
+const WS_ERROR_LABELS = {
+  PROVIDER_AUTH_FAILED: '인증 오류',
+  PROVIDER_AUTH_ERROR: '인증 오류',
+  AUTH_ERROR: '인증 오류',
+  PROVIDER_KEY_REQUIRED: 'API Key 필요',
+  PROVIDER_PAYMENT_REQUIRED: '크레딧/결제 필요',
+  PAYMENT_REQUIRED: '크레딧/결제 필요',
+  PROVIDER_MODEL_NOT_FOUND: '모델을 찾을 수 없음',
+  MODEL_NOT_FOUND: '모델을 찾을 수 없음',
+  PROVIDER_RATE_LIMITED: '요청 한도 초과',
+  RATE_LIMITED: '요청 한도 초과',
+  PROVIDER_CONTEXT_OVERFLOW: '컨텍스트 한도 초과',
+  CONTEXT_OVERFLOW: '컨텍스트 한도 초과',
+  PROVIDER_BAD_REQUEST: '잘못된 API 요청',
+  BAD_REQUEST: '잘못된 API 요청',
+  PROVIDER_CONNECTION_FAILED: '공급자 연결 실패',
+  PROVIDER_CONNECTION_ERROR: '공급자 연결 실패',
+  CONNECTION_ERROR: '공급자 연결 실패',
+  PROVIDER_DISABLED: '공급자 비활성화',
+  PROVIDER_TIMEOUT: '응답 시간 초과',
+  STREAM_TIMEOUT: '응답 시간 초과',
+  STREAM_CANCELLED: '응답 중지됨',
+};
+
+/**
+ * PROV-H08: 백엔드 세분화 WS 에러(code/status_code/content)를 누락 없이 사용자 안내 텍스트로 정규화한다.
+ */
+function formatWsErrorNotice(data) {
+  const code = String(data?.code || '').trim();
+  const detail = String(data?.content || data?.message || '알 수 없는 오류가 발생했습니다.').trim();
+  let label = WS_ERROR_LABELS[code] || '';
+  if (!label && data?.status_code) {
+    const status = Number(data.status_code);
+    if (status === 401 || status === 403) label = '인증 오류';
+    else if (status === 402) label = '크레딧/결제 필요';
+    else if (status === 404) label = '모델을 찾을 수 없음';
+    else if (status === 429) label = '요청 한도 초과';
+    else if (status === 400) label = '잘못된 API 요청';
+  }
+  const roleTitle = label ? `오류 · ${label}` : '오류';
+  const toastType = code === 'STREAM_CANCELLED'
+    ? 'info'
+    : (code === 'PROVIDER_RATE_LIMITED' || code === 'RATE_LIMITED' || code === 'PROVIDER_DISABLED'
+      ? 'warning'
+      : 'error');
+  const displayText = label && !detail.includes(label) ? `[${label}] ${detail}` : detail;
+  return { roleTitle, displayText, toastType, code };
+}
+
 function setAnalyzingBarVisible(visible) {
   const bar = document.getElementById('analyzing-status-bar');
   if (bar) bar.classList.toggle('visible', Boolean(visible));
@@ -328,17 +377,23 @@ export async function connectWebSocket(sessionId, { generation, signal } = {}) {
         );
         showToast(data.content || '후처리가 중단되었으며 AI 응답은 보존되었습니다.', 'warning', 4000);
       } else {
+        const { roleTitle, displayText, toastType } = formatWsErrorNotice(data);
         const streamingMsg = messagesEl.querySelector('.message-streaming');
         if (streamingMsg) {
           streamingMsg.classList.remove('message-streaming');
           streamingMsg.classList.add('message-error');
-          streamingMsg.querySelector('.message-content').textContent = `오류: ${data.content}`;
+          streamingMsg.setAttribute('role', 'alert');
+          const roleEl = streamingMsg.querySelector('.message-role');
+          if (roleEl) roleEl.textContent = roleTitle;
+          streamingMsg.querySelector('.message-content').textContent = displayText;
         } else {
           const errMsg = document.createElement('div');
           errMsg.className = 'message message-assistant message-error';
-          errMsg.innerHTML = `<div class="message-role">오류</div><div class="message-content">${escapeHtml(data.content)}</div>`;
+          errMsg.setAttribute('role', 'alert');
+          errMsg.innerHTML = `<div class="message-role">${escapeHtml(roleTitle)}</div><div class="message-content">${escapeHtml(displayText)}</div>`;
           messagesEl.appendChild(errMsg);
         }
+        showToast(displayText, toastType, toastType === 'info' ? 3500 : 6000);
       }
       isAnalyzingTurn = false;
       messagesEl.scrollTop = messagesEl.scrollHeight;

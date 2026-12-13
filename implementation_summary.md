@@ -634,3 +634,52 @@ DB migration과 public WebSocket 계약 변경 전에 도메인 타입을 먼저
   - CI/CD & 패키징 빌드: `.github/workflows/ci.yml` & `.github/workflows/release.yml` 구성 및 `.venv/bin/python scripts/build.py --skip-tests --clean --zip` (`v1.3.0`) 패키징 스모크 확인
   - Sealed 문서 무결성: `ZERO_SEALED_DOCS_MODIFIED` (`docs/multi_audit/1`~`8`, `docs/remediation/turn2`~`turn8`, `dynamic_world_audit_report.md`, `dynamic_world_round2_audit_report.md` 무변경)
 - 잔여 리스크: 실 외부 클라우드 API 키 기반 수동 장시간 RP 미실행(Mock Provider·실DB·실브라우저로 대체), 로컬 프록시 환경에서는 loopback 호출 시 `NO_PROXY=127.0.0.1,localhost` 필요.
+
+---
+
+## 14. 프로바이더 · 모델 조회 · API 라이프사이클 리메디에이션 (P0 ~ P2, `PROV-C01` ~ `PROV-M07`, 2026-12-13)
+
+> 상태: **P0 ~ P2 코더 스웜 검증 완료 (최종 독립 재감사 대기)**
+>
+> 기준 계약: `spec.md §19.5`, `DESIGN_DECISIONS.md DD-47`, `designs.md §22`
+>
+> 실행 증거: `docs/remediation/provider_api_lifecycle_evidence.md`
+
+### 14.1 핵심 변경 요약
+
+1. **P0 즉시 복구 (`PROV-C01`, `PROV-C02`, `PROV-C05`, `PROV-H01`~`H03`, `PROV-H08` Key, `PROV-H10`, `PROV-M01`, `PROV-M05` temp)**:
+   - `GeminiProvider._model_to_dict()` 및 `capability_mapper.map_gemini_model()`이 `google-genai==1.75.0`의 실제 `supported_actions`를 최우선 추출하도록 수정하고 `thinking`/`max_temperature`, `gemini-3-*`/`latest` JSON 모드 판정, 비채팅(`*-image*`/`*-tts`/`embedding*`/`aqa`/`veo`/`lyria`) 필터링, `display_name or model_id` 및 `<=0 -> None` 정규화, 이중 `models/` 제거를 적용했다.
+   - `ProviderService.fetch_models()`의 중복 `validate_connection()`을 제거(단일 `list_models()`)하고 `ProviderApiError`/`ProviderConnectionError`를 정확한 HTTP 상태(`400`/`401`/`402`/`403`/`404`/`429`/`502`)로 매핑하며, 0건 시 `200 []` 호환 + `X-Chitchat-Warning-Code: NO_MODELS_FOUND` / `X-Chitchat-Warning` 헤더를 반환하도록 했다.
+   - `ModelCacheRepository.replace_for_provider()` 배치 중복 `model_id` dedup, `api_key.strip()` 및 신규 `gemini`/`openrouter` 필수 API Key 검증(422), 손상 `KeyStore` `KeyStoreError` 복구 폴백, `provider_urls.py` 3사 정규화(Gemini 공백/공식 URL→`None`, LM Studio `/v1` 자동 보정, OpenRouter case-insensitive)를 구현했다.
+   - Windows(`os.name == "nt"`) `KeyStore._lock()`을 `"r+b"`/`"a+b"` + `seek(0)` 1-byte 고정 락으로 수정하고 `NamedTemporaryFile` 예외 시 `unlink(missing_ok=True)`를 보장했다.
+   - `frontend/js/pages/providers.js`에 3사 동적 폼(`syncProviderFormByKind`), `#pf-timeout` 정수 가드, `[테스트]`/`[모델 가져오기]` 로딩·중복 클릭 차단·0건 `warning` 토스트, 저장 직후 원클릭 `연결 테스트 및 모델 가져오기` 동선(`showPostCreateQuickSetup`)을 구현했다.
+2. **P1 런타임 완결성 (`PROV-C03`, `PROV-C04`, `PROV-H05`~`H09`, `PROV-M02`~`M05`)**:
+   - `GeminiProvider`를 네이티브 비동기 `client.aio.models.*` + `types.HttpOptions(timeout=timeout_seconds*1000)` + `await _aclose_gemini_client(client)`로 전환하고 `ThinkingConfig(thinking_budget=...)` 및 `usage["thoughts_token_count"]` 수집, `presence_penalty`/`frequency_penalty` 제거, `genai.errors.APIError`→`ProviderApiError(status_code=e.code)` 변환을 적용했다.
+   - OpenRouter `output_modalities` 비채팅 필터·SSE 미드-스트림 오류 예외·무공백 `data:{...}` 파싱, LM Studio `/api/v0/models` 우선 조회(`loaded_context_length`, `embeddings` 제외)·선택적 로컬 Bearer 토큰·SSE 오류 예외를 적용했다.
+   - `Provider.enabled` API/UI 토글 및 전 소비 경로(`test_connection`, `fetch_models`, `ChatService`, `PostTurnAnalyzer`, `VibeFillService`) 차단, `VibeFillService` capability 클램핑·`json_mode=True`·URL 검증·실제 사유 요약, `ChatService`↔`chat_composer.js` 11종 세분화 WS 오류 코드 1:1 정합, DB-first `delete_provider()` + KeyStore 후정리 + `UserPreferences.default_provider_id` 고아 정리를 완성했다.
+3. **P2 온보딩 & 캐시 메타 완성도 (`PROV-H04`, `PROV-H11`, `PROV-M06`, `PROV-M07`, Low)**:
+   - `ProviderResponse`(`cached_model_count`, `cache_fetched_at`)와 `ModelCacheResponse`(`fetched_at`, `is_expired`, `supported_parameters`, `supports_json_mode`, `is_thinking`) 확장, 기존 `ModelProfile` `PUT` 편집 시 24h TTL 차단 완화, `base_url` 변경 시 구 `model_cache` 무효화, LM Studio `top_k`/`seed` 전달을 구현했다.
+   - Alembic 리비전 `0b4d8e2f6a11`로 FK 인덱스 2종(`ix_model_profiles_provider_profile`, `ix_chat_profiles_model_profile`)을 추가하고 번들 `chitchat.sqlite3`를 동기화했다.
+   - `models.js` 인라인 `[모델 새로고침]`·24h 만료 배너·검색 필터(`#mp-model-search`)·Capability 배지·`supported_parameters` 기반 구조화 파라미터 폼(+양방향 `고급 JSON` 토글), 0-공급자 시 `providers` 탭 자동 오픈, 빈 상태 바로가기, `chat_profiles.js` 비활성 AI 페르소나 필터, VibeFill `Promise.all` 병렬 로드 및 `ModelProfile` 빠른 선택, `chat.js:147` 버전 표시를 완성했다.
+
+### 14.2 주요 신규·갱신 파일 책임
+
+| 파일 | 책임 |
+|---|---|
+| `alembic/versions/0b4d8e2f6a11_add_model_and_chat_profile_fk_indexes.py` | `model_profiles.provider_profile_id`·`chat_profiles.model_profile_id` FK 인덱스 가역 마이그레이션 |
+| `src/chitchat/providers/gemini_provider.py` | `supported_actions`, 네이티브 `client.aio` + `HttpOptions(ms)` + `aclose()`, `ThinkingConfig`, `APIError.code` 보존 |
+| `src/chitchat/secrets/key_store.py` | Windows `msvcrt.locking` `"r+b"`/`"a+b"` + `seek(0)` 1-byte 고정 락 및 임시 파일 예외 정리 |
+| `src/chitchat/security/provider_urls.py` | Gemini 공백/공식 URL→`None`, LM Studio `/v1` 자동 보정, OpenRouter 대소문자 정규화 |
+| `frontend/js/pages/providers.js` / `models.js` | 3사 동적 폼, 카드 캐시 메타, 인라인 새로고침, 모델 검색 피커, Capability 배지, 구조화 파라미터 폼 + JSON 토글 |
+| `tests/test_provider_lifecycle_p0.py` ~ `test_provider_lifecycle_p2.py` | 실제 `google.genai.types.Model` 계약·Windows 락·네이티브 `client.aio`/Thinking·TTL 완화·Alembic FK 인덱스 RED→GREEN 12건 |
+
+### 14.3 P0 ~ P2 코더 검증 근거 요약 (스웜 `@verifier` 실행 — 최종 독립 재감사 대기)
+
+- `.venv/bin/ruff check .`: `All checks passed!` (0 errors)
+- `.venv/bin/mypy src/chitchat`: `Success: no issues found in 58 source files`
+- `.venv/bin/pytest -q`: `421 passed, 552 warnings in 16.02s` (P0 `4 passed` + P1 `3 passed` + P2 `5 passed`, 실제 `google.genai.types.Model` 검증·가짜 `MagicMock.supported_generation_methods` 0건)
+- JS/MJS 구문 & 이모지 스캔: 22개 JS/MJS `ALL_22_JS_MJS_OK`, `frontend/**/*.{html,js,css}` `EMOJI_HITS: 0`
+- 실브라우저 Chrome CDP E2E (격리 `/tmp` DB, port `8127`, 1440×900): `verify_spa_lifecycle.mjs 2`, `verify_spa_rapid_navigation.mjs`, `verify_spa_mutation_navigation.mjs`, `verify_phase4_chat_first_ui.mjs` (`providerDynamicForm` + `modelProfileUx` 포함) 4종 모두 `pass: true, runtimeErrors: 0`
+- 실DB Alembic 검증(`/tmp` 격리): Fresh DB, `a1c6a13881f4 -> head`, `f94c1a7b3e20 -> head`, 번들 `chitchat.sqlite3` 모두 `0b4d8e2f6a11`, `PRAGMA foreign_key_check == []`, `ON DELETE CASCADE` 및 5개 FK 인덱스 확인
+- Sealed 문서 무결성: `ZERO_SEALED_DOCS_MODIFIED`
+- 잔여 리스크: 실제 외부 클라우드 API 키 기반 라이브 네트워크 호출 미실행, P0~P2 변경분 반영 후 PyInstaller 재빌드(`scripts/build.py`) 미실행, 최종 릴리스 판정은 별도 읽기 전용 독립 재감사 대기 상태다.

@@ -59,11 +59,15 @@ jobs:
               ver = con.execute("SELECT version_num FROM alembic_version").fetchall()
               cm_ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chat_messages'").fetchone()[0]
               tr_ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_results'").fetchone()[0]
+              mp_idx = {r[1] for r in con.execute("PRAGMA index_list(model_profiles)").fetchall()}
+              cp_idx = {r[1] for r in con.execute("PRAGMA index_list(chat_profiles)").fetchall()}
               con.close()
-              assert ver == [("f94c1a7b3e20",)], f"Unexpected revision: {ver}"
+              assert ver == [("0b4d8e2f6a11",)], f"Unexpected revision: {ver}"
               assert fk == [], f"Foreign key check failed: {fk}"
               assert "ON DELETE CASCADE" in cm_ddl, "chat_messages missing ON DELETE CASCADE"
               assert tr_ddl.count("ON DELETE CASCADE") == 3, "turn_results missing ON DELETE CASCADE"
+              assert "ix_model_profiles_provider_profile" in mp_idx, f"Missing model_profiles FK index: {mp_idx}"
+              assert "ix_chat_profiles_model_profile" in cp_idx, f"Missing chat_profiles FK index: {cp_idx}"
               print("MIGRATION_OK:", ver)
           PY
 

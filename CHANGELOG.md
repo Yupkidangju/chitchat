@@ -9,6 +9,22 @@
 
 ## [Unreleased]
 
+## [v1.4.0] - 2026-12-13
+
+### 추가됨
+
+- **프로바이더 · 모델 조회 · API 라이프사이클 리메디에이션 (P0 ~ P2, `PROV-C01` ~ `PROV-M07`)**:
+  - `Provider.enabled` 생성/수정/UI 토글 및 전 소비 경로(`test_connection`, `fetch_models`, `ChatService`, `PostTurnAnalyzer`, `VibeFillService`) 차단, 세분화 WS 오류 코드 11종(`PROVIDER_DISABLED`/`PROVIDER_AUTH_FAILED`/`PROVIDER_PAYMENT_REQUIRED`/`PROVIDER_MODEL_NOT_FOUND`/`PROVIDER_RATE_LIMITED`/`PROVIDER_BAD_REQUEST`/`PROVIDER_CONNECTION_FAILED`/`PROVIDER_TIMEOUT`/`PROVIDER_KEY_REQUIRED` 등)과 UI 알림 연동을 추가했다.
+  - `ProviderResponse`(`cached_model_count`, `cache_fetched_at`) 및 `ModelCacheResponse`(`fetched_at`, `is_expired`, `supported_parameters`, `supports_json_mode`, `is_thinking`) 확장, 가역 Alembic 리비전 `0b4d8e2f6a11`(`ix_model_profiles_provider_profile`, `ix_chat_profiles_model_profile` FK 인덱스), LM Studio `/api/v0/models` 우선 조회·선택적 로컬 Bearer 토큰·`top_k`/`seed` 전달, 실제 `google.genai.types.Model` 기반 회귀 테스트(`tests/test_provider_lifecycle_p0.py`~`p2.py`)를 추가했다.
+  - `providers.js` 3사 동적 폼(`gemini`/`openrouter`/`lm_studio`)·저장 직후 원클릭 테스트/가져오기 CTA·카드 캐시 메타, `models.js` 인라인 `[모델 새로고침]`·모델 검색 피커·Capability 배지·`supported_parameters` 기반 구조화 파라미터 폼(+양방향 `고급 JSON` 토글), 0-공급자 시 `providers` 자동 진입·빈 상태 바로가기·VibeFill `Promise.all` 병렬 로드 및 `ModelProfile` 빠른 선택을 추가했다.
+
+### 수정됨
+
+- **Gemini `모델 가져오기` 0건 탈락 · 네이티브 비동기 전환 · Windows `KeyStore` 락 · 3사 런타임 안정화 (P0 ~ P2, `PROV-C01` ~ `PROV-M07`)**:
+  - `google-genai==1.75.0`의 `supported_actions` 우선 추출·비채팅 모델 필터·`gemini-3-*`/`latest` JSON 모드 판정·이중 `models/` 제거로 Gemini 모델 목록 0건 탈락을 해결하고, 네이티브 `client.aio.models.*` + `HttpOptions(timeout=ms)` + `aclose()`, `ThinkingConfig` 및 `thoughts_token_count` 수집, 미지원 penalty 제거, `APIError.code` 보존을 적용했다.
+  - `fetch_models()` 중복 `validate_connection()` 제거·HTTP `400`/`401`/`402`/`403`/`404`/`429`/`502` 매핑·0건 `X-Chitchat-Warning-Code: NO_MODELS_FOUND` 경고·배치 `model_id` dedup, `api_key.strip()`/필수 검증, 손상 `KeyStore` 복구 폴백, DB-first `delete_provider()` + `default_provider_id` 정리, `provider_urls.py` 3사 정규화, Windows `msvcrt.locking` `"r+b"`/`"a+b"` + `seek(0)` 1-byte 고정 락 및 임시 파일 예외 정리를 수정했다.
+  - OpenRouter `output_modalities` 필터 및 OpenRouter/LM Studio SSE 미드-스트림 오류 예외, LM Studio `trust_env=False` 로컬 프록시 우회, `VibeFillService` capability 클램핑·`json_mode=True`·실제 사유 요약, 기존 `ModelProfile` `PUT` 편집 시 24h TTL 차단 완화 및 `base_url` 변경 시 구 캐시 무효화, `chat_profiles.js` 비활성 페르소나 필터, 비활성 프로바이더 카드 중복 배지 정리, `chat.js` 폴백 버전(`v1.4.0`) 및 CI/Release 워크플로우 Alembic head(`0b4d8e2f6a11`) 검증 동기화를 완료했다. 실행 검증 증거는 `docs/remediation/provider_api_lifecycle_evidence.md`에 기록했다.
+
 ## [v1.3.2] - 2026-12-07
 
 ### 수정됨

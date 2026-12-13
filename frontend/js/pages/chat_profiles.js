@@ -10,6 +10,10 @@ import { activateDialog, closeDialog } from '../dialog.js';
 // 편집 모달에 기존 ChatProfile 데이터를 전달하기 위한 캐시
 let chatProfileById = new Map();
 
+function navigateToSettingsTab(tab) {
+  document.dispatchEvent(new CustomEvent('chitchat:navigate-settings', { detail: { tab } }));
+}
+
 /**
  * 채팅 프로필 페이지를 렌더링한다.
  * @param {HTMLElement} container - #page-container
@@ -48,6 +52,11 @@ export async function renderChatProfiles(container, { signal } = {}) {
         break;
       }
       case 'deleteChatProfile': deleteChatProfile(actionId); break;
+      case 'goToTab': {
+        const tab = el.dataset.tab;
+        if (tab) navigateToSettingsTab(tab);
+        break;
+      }
       case 'closeModal': {
         const mid = el.dataset.modalId;
         if (mid) { const modal = document.getElementById(mid); if (modal) closeDialog(modal); }
@@ -70,8 +79,13 @@ async function loadChatProfiles(signal) {
     if (profiles.length === 0) {
       listEl.innerHTML = `
         <div style="text-align: center; padding: 2rem; color: var(--text-secondary);">
-          <p style="font-size: 1.2rem;">채팅 프로필이 없습니다</p>
-          <p>모델 프로필과 AI 페르소나를 먼저 등록한 후, 채팅 프로필을 만드세요.</p>
+          <p style="font-size: 1.15rem; color: var(--text-primary); margin-bottom: 0.4rem;">채팅 프로필이 없습니다</p>
+          <p>공급자, 모델 프로필, AI 페르소나를 준비한 뒤 채팅 프로필을 만드세요.</p>
+          <div class="empty-shortcuts">
+            <button type="button" class="btn btn-sm" data-action="goToTab" data-tab="providers">공급자 설정</button>
+            <button type="button" class="btn btn-sm" data-action="goToTab" data-tab="models">모델 설정</button>
+            <button type="button" class="btn btn-sm" data-action="goToTab" data-tab="personas">페르소나</button>
+          </div>
         </div>
       `;
       return;
@@ -156,7 +170,7 @@ async function showChatProfileForm(existing = null, signal) {
           <textarea id="cp-system-base" class="input" rows="4" placeholder="시스템 기본 지시사항..."></textarea>
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">${existing ? '수정' : '생성'}</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-chat-profile">${existing ? '수정' : '생성'}</button>
           <button type="button" class="btn" data-action="closeModal" data-modal-id="cp-form-modal">취소</button>
         </div>
       </form>
@@ -167,30 +181,73 @@ async function showChatProfileForm(existing = null, signal) {
     const option = document.createElement('option'); option.value = model.id;
     option.textContent = `${model.name} (${model.model_id})`; modelSelect.appendChild(option);
   }
+  if (modelProfiles.length === 0) {
+    const hint = document.createElement('div');
+    hint.style.marginTop = '6px';
+    const msg = document.createElement('span');
+    msg.className = 'text-secondary';
+    msg.style.fontSize = '0.8rem';
+    msg.textContent = '모델 프로필이 없습니다.';
+    const goBtn = document.createElement('button');
+    goBtn.type = 'button';
+    goBtn.className = 'btn btn-sm';
+    goBtn.style.marginLeft = '6px';
+    goBtn.textContent = '모델 설정으로 이동';
+    goBtn.addEventListener('click', () => {
+      closeDialog(modal);
+      navigateToSettingsTab('models');
+    });
+    hint.append(msg, goBtn);
+    modelSelect.parentElement.appendChild(hint);
+  }
   const selectedPersonas = new Set(existing?.ai_persona_ids || []);
   const selectedLorebooks = new Set(existing?.lorebook_ids || []);
   const selectedWorldbooks = new Set(existing?.worldbook_ids || []);
-  const populateChecks = (id, items, selectedSet) => {
+  // PROV-M06: 비활성 AI 페르소나는 신규 선택에서 제외(422 방지), 기존 편집 중 선택된 항목만 경고 라벨로 표시
+  const selectablePersonas = personas.filter(p => p.enabled !== false || selectedPersonas.has(p.id));
+  const populateChecks = (id, items, selectedSet, emptyShortcut = null) => {
     const target = document.getElementById(id);
-    if (!items.length) { const text = document.createElement('p'); text.className = 'text-secondary'; text.textContent = '등록된 항목이 없습니다'; target.appendChild(text); return; }
+    if (!items.length) {
+      const text = document.createElement('p');
+      text.className = 'text-secondary';
+      text.textContent = '선택 가능한 항목이 없습니다';
+      target.appendChild(text);
+      if (emptyShortcut) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm';
+        btn.style.marginTop = '6px';
+        btn.textContent = emptyShortcut.label;
+        btn.addEventListener('click', () => {
+          closeDialog(modal);
+          navigateToSettingsTab(emptyShortcut.tab);
+        });
+        target.appendChild(btn);
+      }
+      return;
+    }
     for (const item of items) {
       const label = document.createElement('label'); label.className = 'checkbox-item';
       const input = document.createElement('input'); input.type = 'checkbox'; input.value = item.id;
       input.checked = selectedSet.has(item.id);
-      label.append(input, document.createTextNode(` ${item.name}`)); target.appendChild(label);
+      const disabledNote = item.enabled === false ? ' [비활성 - 선택 해제 필요]' : '';
+      label.append(input, document.createTextNode(` ${item.name}${disabledNote}`)); target.appendChild(label);
     }
   };
-  populateChecks('cp-personas', personas, selectedPersonas);
+  populateChecks('cp-personas', selectablePersonas, selectedPersonas, { label: '페르소나 생성하러 가기', tab: 'personas' });
   populateChecks('cp-lorebooks', lorebooks, selectedLorebooks);
   populateChecks('cp-worldbooks', worldbooks, selectedWorldbooks);
   document.getElementById('cp-name').value = existing?.name || '';
   if (existing?.model_profile_id) modelSelect.value = existing.model_profile_id;
+  else if (modelProfiles.length === 1) modelSelect.value = modelProfiles[0].id;
   document.getElementById('cp-system-base').value = existing?.system_base || '';
   activateDialog(modal, { initialFocus: '#cp-name', label: existing ? 'Chat profile 편집' : 'Chat profile 생성' });
 
   // 폼 제출
+  let submitting = false;
   document.getElementById('chat-profile-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (submitting) return;
     const modelId = modelSelect.value;
     if (!modelId) {
       showToast('모델 프로필을 선택해주세요.', 'warning');
@@ -228,6 +285,11 @@ async function showChatProfileForm(existing = null, signal) {
       system_base: document.getElementById('cp-system-base').value,
     };
 
+    const submitBtn = document.getElementById('btn-submit-chat-profile');
+    submitting = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = existing ? '수정 중...' : '생성 중...';
+
     try {
       if (existing) {
         await apiPut(`/chat-profiles/${existing.id}`, body);
@@ -239,6 +301,11 @@ async function showChatProfileForm(existing = null, signal) {
       closeDialog(modal);
       await loadChatProfiles();
     } catch (err) {
+      submitting = false;
+      if (submitBtn.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = existing ? '수정' : '생성';
+      }
       showToast(`오류: ${err.message}`, 'error', 5000);
     }
   });

@@ -69,7 +69,8 @@ class KeyStore:
 
         # 1. 스레드 락 획득
         with self._thread_lock:
-            lock_file = None
+            lock_file: Any = None
+            nt_locked = False
             try:
                 # 2. 파일 락 획득
                 if os.name == "posix":
@@ -82,21 +83,24 @@ class KeyStore:
                     fcntl.flock(lock_file, fcntl.LOCK_EX)
                 elif os.name == "nt":
                     import msvcrt
-                    lock_file = open(lock_path, "w", encoding="utf-8")
+                    # PROV-C05: 절대 'w'로 절단하지 않고 r+b/a+b로 열어 바이트 0(seek(0)) 1바이트만 잠금/해제
+                    mode = "r+b" if lock_path.exists() else "a+b"
+                    lock_file = open(lock_path, mode)
+                    lock_file.seek(0, os.SEEK_END)
+                    if lock_file.tell() == 0:
+                        lock_file.write(b"L")
+                        lock_file.flush()
                     # Non-blocking lock을 루프로 5초간 대기하여 획득 시도
                     start_time = time.time()
-                    locked = False
                     while time.time() - start_time < 5.0:
                         try:
-                            # 1바이트 락 설정
-                            lock_file.write("L")
-                            lock_file.flush()
+                            lock_file.seek(0)
                             msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-                            locked = True
+                            nt_locked = True
                             break
                         except OSError:
                             time.sleep(0.05)
-                    if not locked:
+                    if not nt_locked:
                         raise KeyStoreError("secret 저장소 파일 락을 획득하지 못했습니다 (타임아웃)")
                 yield
             finally:
@@ -105,7 +109,7 @@ class KeyStore:
                         if os.name == "posix":
                             import fcntl
                             fcntl.flock(lock_file, fcntl.LOCK_UN)
-                        elif os.name == "nt":
+                        elif os.name == "nt" and nt_locked:
                             lock_file.seek(0)
                             import msvcrt
                             msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
@@ -193,7 +197,8 @@ class KeyStore:
                 key = self._key_path.read_bytes().strip()
             else:
                 key = Fernet.generate_key()
-                # 2. 임시 파일 + atomic replace 방식으로 key 파일 생성
+                # 2. 임시 파일 + atomic replace 방식으로 key 파일 생성 (PROV-M05: 실패 시 임시 파일 정리)
+                tmp_path: Path | None = None
                 try:
                     with tempfile.NamedTemporaryFile(
                         "wb",
@@ -206,9 +211,16 @@ class KeyStore:
 
                     KeyStore._chmod_private(tmp_path, 0o600)
                     tmp_path.replace(self._key_path)
+                    tmp_path = None
                     KeyStore._chmod_private(self._key_path, 0o600)
                 except OSError as e:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
                     raise KeyStoreError(f"key 파일을 저장할 수 없습니다 (Atomic write 실패): {e}") from e
+                except Exception:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                    raise
             return Fernet(key)
         except KeyStoreError:
             raise
@@ -246,9 +258,10 @@ class KeyStore:
         return {"version": 1, "secrets": secrets}
 
     def _write_store(self, payload: _StorePayload) -> None:
-        """저장소 JSON을 atomic replace 방식으로 기록한다."""
+        """저장소 JSON을 atomic replace 방식으로 기록한다. (PROV-M05: 실패 시 임시 파일 정리)"""
         self._ensure_storage_dir()
         encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+        tmp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
                 "w",
@@ -262,9 +275,16 @@ class KeyStore:
                 tmp_path = Path(tmp.name)
             self._chmod_private(tmp_path, 0o600)
             tmp_path.replace(self._store_path)
+            tmp_path = None
             self._chmod_private(self._store_path, 0o600)
         except OSError as e:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise KeyStoreError(f"secret 저장소를 기록할 수 없습니다: {e}") from e
+        except Exception:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def set_key(
         self,

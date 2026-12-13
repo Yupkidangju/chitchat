@@ -393,26 +393,26 @@ async function showWorldVibeFillModal(worldbookId, bookName, signal) {
   modal.innerHTML = '<div class="modal-content card"><p style="color: var(--text-secondary);">로딩 중...</p></div>';
 
   try {
-    // 병렬로 페르소나, 로어북, 프로바이더 목록 로드
-    const [personas, lorebooks, providers] = await Promise.all([
+    // 병렬로 페르소나, 로어북, 프로바이더, 모델 프로필 목록 로드 (PROV-H11)
+    const [personas, lorebooks, allProviders, modelProfiles] = await Promise.all([
       apiGet('/personas', { signal }),
       apiGet('/lorebooks', { signal }),
       apiGet('/providers', { signal }),
+      apiGet('/model-profiles', { signal }).catch(() => []),
     ]);
     if (signal?.aborted || !modal.isConnected) return;
 
-    // 프로바이더별 모델 목록
+    const providers = allProviders.filter(p => p.enabled !== false);
     const providerModels = {};
-    for (const prov of providers) {
+    await Promise.all(providers.map(async (prov) => {
       try {
         const models = await apiGet(`/providers/${prov.id}/models`, { signal });
-        if (signal?.aborted || !modal.isConnected) return;
-        providerModels[prov.id] = models;
-      } catch (err) {
-        if (err.name === 'AbortError' || signal?.aborted) return;
+        providerModels[prov.id] = Array.isArray(models) ? models : [];
+      } catch {
         providerModels[prov.id] = [];
       }
-    }
+    }));
+    if (signal?.aborted || !modal.isConnected) return;
 
     modal.innerHTML = `
       <div class="modal-content card" style="max-width: 700px; max-height: 85vh; overflow-y: auto;">
@@ -448,6 +448,12 @@ async function showWorldVibeFillModal(worldbookId, bookName, signal) {
               placeholder="예: 어둠의 마법이 지배하는 황폐한 대륙, 빛을 되찾으려는 저항 세력"
             ></textarea>
           </div>
+          <div class="form-group" id="world-vf-profile-group" style="display: none;">
+            <label for="world-vf-model-profile">저장된 모델 프로필 빠른 선택 (선택)</label>
+            <select id="world-vf-model-profile" class="input">
+              <option value="">직접 선택</option>
+            </select>
+          </div>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
             <div class="form-group">
               <label>Provider</label>
@@ -459,6 +465,10 @@ async function showWorldVibeFillModal(worldbookId, bookName, signal) {
                 <option value="">Provider를 선택하세요</option>
               </select>
             </div>
+          </div>
+          <div id="world-vf-empty-shortcut" style="display: none; margin-bottom: 1rem;">
+            <span class="text-secondary" style="font-size: 0.8rem;">사용 가능한 활성 공급자가 없습니다.</span>
+            <button type="button" class="btn btn-sm" id="btn-world-vf-go-providers" style="margin-left: 6px;">공급자 설정으로 이동</button>
           </div>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="world-vf-submit">생성</button>
@@ -489,17 +499,53 @@ async function showWorldVibeFillModal(worldbookId, bookName, signal) {
       const option = document.createElement('option'); option.value = provider.id;
       option.textContent = `${provider.name} (${provider.provider_kind})`; provSelect.appendChild(option);
     }
+    if (providers.length === 0) {
+      document.getElementById('world-vf-empty-shortcut').style.display = 'block';
+      document.getElementById('btn-world-vf-go-providers').addEventListener('click', () => {
+        closeDialog(modal);
+        document.dispatchEvent(new CustomEvent('chitchat:navigate-settings', { detail: { tab: 'providers' } }));
+      });
+    }
     const defaultProviderId = getState('defaultProviderId');
     if (defaultProviderId && providers.some(p => p.id === defaultProviderId)) {
       provSelect.value = defaultProviderId;
     }
     const modelSelect = document.getElementById('world-vf-model');
-    const updateModels = () => {
+    const updateModels = (preferredModelId = '') => {
       const models = providerModels[provSelect.value] || [];
       populateModelSelect(modelSelect, models);
+      if (preferredModelId) {
+        if (![...modelSelect.options].some(opt => opt.value === preferredModelId)) {
+          const opt = document.createElement('option');
+          opt.value = preferredModelId;
+          opt.textContent = preferredModelId;
+          modelSelect.prepend(opt);
+        }
+        modelSelect.value = preferredModelId;
+      }
     };
-    provSelect.addEventListener('change', updateModels);
+    provSelect.addEventListener('change', () => updateModels());
     if (providers.length > 0) updateModels();
+
+    const enabledProviderIds = new Set(providers.map(p => p.id));
+    const usableProfiles = (modelProfiles || []).filter(mp => enabledProviderIds.has(mp.provider_profile_id));
+    if (usableProfiles.length > 0) {
+      const profileGroup = document.getElementById('world-vf-profile-group');
+      const profileSelect = document.getElementById('world-vf-model-profile');
+      profileGroup.style.display = 'block';
+      for (const mp of usableProfiles) {
+        const opt = document.createElement('option');
+        opt.value = mp.id;
+        opt.textContent = `${mp.name} (${mp.model_id})`;
+        profileSelect.appendChild(opt);
+      }
+      profileSelect.addEventListener('change', () => {
+        const chosen = usableProfiles.find(mp => mp.id === profileSelect.value);
+        if (!chosen) return;
+        provSelect.value = chosen.provider_profile_id;
+        updateModels(chosen.model_id);
+      });
+    }
 
     // 제출 핸들러
     document.getElementById('world-vf-form').addEventListener('submit', async (e) => {

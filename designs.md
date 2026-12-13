@@ -1675,3 +1675,48 @@ flowchart LR
    - **세션 전환 캐시 & 재생성 가드**: 세션 전환/삭제 시 `chat_composer.js`의 `lastSceneState`/`characterNameById`/`lastDynamicCharacters`를 즉시 초기화하고, `재생성` 버튼은 마지막 어시스턴트 버블에만 노출하며 중복 클릭을 차단한다(`R2-H08`).
    - **API 검증 오류 (`FD-06`, `R2-H09`)**: `api.js` `apiError()`가 `422` 응답의 `error.details[{field, message}]`를 에러 메시지에 결합해 토스트로 노출하며 `409 Conflict` 참조 차단은 원인 엔티티와 해결 방법을 안내한다.
    - **안전 렌더링**: 모든 외부·DB·LLM·오류 문자열은 `textContent` 또는 DOM property API로만 바인딩하며 인라인 `onclick`과 미인코딩 `innerHTML` 보간을 금지한다.
+
+---
+
+## 22. 프로바이더 동적 폼 · 모델 피커/파라미터 UI · 온보딩 동선 (P0 ~ P2, `PROV-H10` / `PROV-H11` / `PROV-M06`)
+
+> 상태: **동결된 구현 지시서 (Frozen Design Contract, 2026-12-13)**
+>
+> 상위 계약: `spec.md §19.5`, `DESIGN_DECISIONS.md DD-47`, `designs.md §21` (Monochrome Editorial B&W · Zero-Emoji Chrome · `textContent`/DOM property 안전 렌더링 불변조건 동일 적용)
+
+### 22.1 공급자 종류별 동적 폼 계약 (`frontend/js/pages/providers.js`, `PROV-H10` · `PROV-H09`)
+
+`#pf-kind` 초기 렌더, 변경(`change`) 이벤트, 편집 모드(`provider_kind` 잠금) 모두에서 아래 표를 동일하게 적용한다:
+
+| 공급자 종류 (`#pf-kind`) | `Base URL` 필드 정책 | `API Key` 필드 정책 | 기본 안내 및 검증 |
+|---|---|---|---|
+| `gemini` | 입력 필드 **숨김** + 읽기 전용 안내 텍스트(`Google 공식 Gemini API 엔드포인트가 자동 사용됩니다.`) 표시, 제출 값 `null` | 신규 생성 시 **필수(`required`)**, placeholder `AIza...` (편집 시 미입력하면 기존 키 유지 안내) | `#pf-timeout` `required` + 숫자 범위(`5..600`) 가드, `#pf-enabled` 토글 지원(P1) |
+| `openrouter` | **읽기 전용(`readOnly`)** `https://openrouter.ai/api/v1` 고정 표시 | 신규 생성 시 **필수(`required`)**, placeholder `sk-or-...` (편집 시 기존 키 유지 안내) | `#pf-timeout` `required` + 숫자 가드, `#pf-enabled` 토글 지원(P1) |
+| `lm_studio` | **편집 가능**, placeholder `http://localhost:1234/v1` (경로 `/v1` 누락 시 백엔드 자동 보정 안내) | **선택**(로컬 인증 토큰이 설정된 경우에만 입력), placeholder `선택 입력 (로컬 토큰)` | loopback 주소 전용 안내, `#pf-timeout` `required` + 숫자 가드, `#pf-enabled` 토글 지원(P1) |
+
+### 22.2 공급자 카드 · 비동기 액션 로딩 · 저장 후 원클릭 동선 (`PROV-C02`, `PROV-M06`)
+
+1. **버튼 로딩 및 중복 클릭 차단**: `[테스트]` 및 `[모델 가져오기]` 클릭 시 요청 완료 전까지 버튼을 `disabled` 처리하고 진행 라벨(`테스트 중...` / `가져오는 중...`)을 표시한다. 폼 저장 CTA도 in-flight 중 중복 제출을 차단한다.
+2. **0건 모델 경고 규칙**: `POST /api/providers/{id}/fetch-models`가 0건을 반환하면 초록 `success` 토스트를 절대 표시하지 않고 `warning` 토스트(종류별 안내: LM Studio는 모델 로드 여부 확인, Gemini/OpenRouter는 API Key·권한·응답 경고 헤더 `X-Chitchat-Warning` 내용)를 표시한다.
+3. **저장 직후 원클릭 온보딩 CTA**: 신규 공급자 저장 성공 직후 사용자가 별도 카드 버튼을 찾지 않아도 즉시 실행할 수 있는 원클릭 **`연결 테스트 및 모델 가져오기`** CTA(인라인 배너 또는 후속 모달/액션 바)를 제공한다.
+4. **공급자 카드 메타 표시 (`P2`)**: 각 공급자 카드에 활성/비활성 상태 배지, 캐시된 모델 수(예: `캐시 모델 18개`), 최근 모델 조회 시각(`fetched_at` 기반)을 텍스트 라벨 + 단색 SVG 아이콘으로 표시한다.
+
+### 22.3 모델 프로필 피커 · Capability 배지 · 구조화 파라미터 폼 (`frontend/js/pages/models.js`, `PROV-H04` · `PROV-H11`)
+
+1. **인라인 모델 새로고침 & TTL 안내**:
+   - 공급자 선택 영역 옆에 인라인 **`모델 새로고침`** 버튼을 상시 배치하여 캐시가 0건이거나 24시간 TTL이 만료(`is_expired === true`)된 상태에서도 `공급자` 탭으로 왕복하지 않고 즉시 `fetch-models`를 실행할 수 있게 한다.
+   - 만료된 캐시 항목에는 `만료됨 (새로고침 권장)` 배지를 표시하되, 기존 프로필 수정(`PUT`)은 백엔드 완화에 맞춰 차단하지 않는다.
+2. **모델 검색 필터 & Capability 배지**:
+   - 수백 개 모델(OpenRouter 등)을 탐색할 수 있도록 모델 선택 `<select>` 상단에 실시간 **모델 검색 입력창**(`id`/`display_name` casefold 부분 일치)을 배치한다.
+   - 모델 선택 즉시 해당 모델의 Capability 배지(컨텍스트 윈도우, 최대 출력 토큰, `JSON 지원`, `Thinking`)를 `textContent`로 렌더링한다.
+3. **구조화 파라미터 폼 (+ 고급 JSON 토글)**:
+   - 기본 모드는 선택 모델의 `supported_parameters` 기반 **구조화 입력 폼**(`temperature`, `top_p`, `top_k`, `max_output_tokens`, `presence_penalty`, `frequency_penalty`, `seed`, `stop`)으로 제공하여 raw JSON `{}` 직접 작성 장벽을 제거한다.
+   - **`고급 JSON 편집`** 토글을 통해 기존 JSON 직접 편집 모드와 양방향 동기화할 수 있으며, 잘못된 JSON 입력 시 파싱 오류 토스트를 표시하고 저장을 차단한다.
+
+### 22.4 첫 실행 자동 진입 · 빈 상태 바로가기 · VibeFill 병렬 로드 (`PROV-M06` · `PROV-H11`)
+
+1. **0-공급자 자동 진입**: 등록된 공급자가 `0`건인 상태에서 `#settings-panel`을 열면 기본 탭을 `chat-profiles`가 아닌 **`providers`**로 자동 선택해 1단계 설정부터 자연스럽게 시작하도록 유도한다.
+2. **빈 상태 바로가기 CTA**: `채팅`(세션/프로필 0건), `모델 설정`(공급자 0건), `채팅 프로필`(모델 프로필 또는 AI 페르소나 0건)의 빈 상태 카드에 선행 설정 탭으로 바로 이동하는 명시적 버튼(예: `공급자 설정으로 이동`, `모델 프로필 만들기`)을 제공한다. `chat_profiles.js` 체크박스는 `enabled === false`인 비활성 AI 페르소나를 기본 목록에서 제외(또는 선택 불가 표시)해 422 오류를 예방한다.
+3. **VibeFill 모달 병렬 로드 & `ModelProfile` 빠른 선택**:
+   - `personas.js`, `lorebooks.js`, `worldbooks.js`의 VibeFill 모달은 공급자별 캐시 조회를 직렬 `for..of` 대신 `Promise.all`로 병렬 로드하며, 기존 저장된 **`ModelProfile` 빠른 선택** 드롭다운을 제공해 공급자+모델을 원클릭으로 채울 수 있게 한다.
+   - 모든 관리 탭/모달의 비동기 후속 처리는 `signal?.aborted` 및 DOM 연결 여부(`isConnected`)를 검사하며, Zero-Emoji Chrome(단색 1.5px SVG + 텍스트)과 `test_fin_f013` DOM property 안전 규칙을 유지한다.

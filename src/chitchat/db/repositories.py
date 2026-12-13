@@ -120,6 +120,22 @@ class ModelCacheRepository(BaseRepository):
             )
             return list(session.execute(stmt).scalars().all())
 
+    def get_provider_cache_stats(self) -> dict[str, tuple[int, str | None]]:
+        """PROV-M06: 공급자별 캐시 모델 수 및 최신 갱신 시각을 단일 GROUP BY로 조회한다."""
+        with self._get_session() as session:
+            stmt = (
+                select(
+                    ModelCacheRow.provider_profile_id,
+                    func.count(ModelCacheRow.id),
+                    func.max(ModelCacheRow.fetched_at),
+                )
+                .group_by(ModelCacheRow.provider_profile_id)
+            )
+            stats: dict[str, tuple[int, str | None]] = {}
+            for provider_id, count, latest_fetched_at in session.execute(stmt).all():
+                stats[str(provider_id)] = (int(count), str(latest_fetched_at) if latest_fetched_at else None)
+            return stats
+
     def get_by_provider_model(
         self, provider_profile_id: str, model_id: str,
     ) -> ModelCacheRow | None:
@@ -173,8 +189,13 @@ class ModelCacheRepository(BaseRepository):
                 ).scalars().all()
             )
             existing_by_model = {item.model_id: item for item in existing_rows}
-            saved: list[ModelCacheRow] = []
+            # PROV-H03: 배치 내 중복 model_id 사전 dedup(최신 항목 유지)으로 409 IntegrityError 롤백 방지
+            deduped_rows: dict[str, ModelCacheRow] = {}
             for row in rows:
+                deduped_rows[row.model_id] = row
+
+            saved: list[ModelCacheRow] = []
+            for row in deduped_rows.values():
                 existing = existing_by_model.get(row.model_id)
                 if existing is not None:
                     existing.display_name = row.display_name
@@ -189,6 +210,7 @@ class ModelCacheRepository(BaseRepository):
                     saved.append(existing)
                 else:
                     session.add(row)
+                    existing_by_model[row.model_id] = row
                     saved.append(row)
             session.commit()
             for item in saved:

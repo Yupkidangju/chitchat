@@ -86,7 +86,10 @@ function handleSettingsPanelClosed() {
 }
 
 export async function openSettingsPanel(initialTab = null) {
-  const targetTab = initialTab || getState('settingsTab') || 'chat-profiles';
+  const defaultTab = getState('hasProviders') === false
+    ? 'providers'
+    : (getState('settingsTab') || 'chat-profiles');
+  const targetTab = initialTab || defaultTab;
   const alreadyOpen = isDialogOpen(settingsPanel);
 
   settingsPanel.style.display = 'flex';
@@ -148,6 +151,14 @@ settingsPanel?.addEventListener('click', (event) => {
   }
 });
 
+// 빈 상태 바로가기 등 페이지 내부에서 설정 탭 이동을 요청할 때 사용한다 (순환 import 방지)
+document.addEventListener('chitchat:navigate-settings', (event) => {
+  const tab = event.detail?.tab;
+  if (tab && SETTINGS_RENDERERS[tab]) {
+    openSettingsPanel(tab);
+  }
+});
+
 // 전역 단축키: Ctrl+, (macOS Cmd+,)로 #settings-panel 열기/닫기
 // 채팅 영역 .modal(z-index: 1400)이 최상단에 열려 있으면 z-index/포커스 역전을 막기 위해 무시한다.
 document.addEventListener('keydown', (event) => {
@@ -173,15 +184,21 @@ async function init() {
     console.error('서버 연결 실패:', err);
   }
 
-  // 저장된 설정(테마, 폰트, 기본 Provider) 로드 및 즉시 적용 (기본: light, medium=15px)
+  // 저장된 설정(테마, 폰트, 기본 Provider) 및 공급자 존재 여부 로드
   applyTheme('light');
   applyFontSize('medium');
   try {
-    const settings = await apiGet('/settings');
+    const [settings, providers] = await Promise.all([
+      apiGet('/settings'),
+      apiGet('/providers').catch(() => null),
+    ]);
     applyTheme(settings.theme || 'light');
     applyFontSize(settings.font_size || 'medium');
     setState('defaultProviderId', settings.default_provider_id || '');
     setState('vibeOutputLanguage', settings.vibe_output_language || 'ko');
+    if (Array.isArray(providers)) {
+      setState('hasProviders', providers.length > 0);
+    }
   } catch {
     // 설정 로드 실패 시 기본값 유지 (light, 15px)
   }
@@ -189,6 +206,7 @@ async function init() {
   // Chat-First 3-Zone 워크스페이스 렌더링
   try {
     await renderChat(chatWorkspace, {}, {
+      appVersion: healthData?.version ? `v${healthData.version}` : '',
       onOpenSettings: (tab) => openSettingsPanel(tab),
       onToggleTheme: () => toggleThemeQuick(),
     });

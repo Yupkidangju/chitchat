@@ -2182,6 +2182,86 @@ WebSocket 완료 이벤트:
 
 ---
 
+## 19.5 프로바이더 · 모델 조회 · API 라이프사이클 리메디에이션 계약 (P0 ~ P2, `PROV-C01` ~ `PROV-M07`)
+
+> 상태: **계약 동결 (Document-First Frozen Contract, 2026-12-13)**
+>
+> 근거: `docs/remediation/provider_api_lifecycle_audit_report.md` (`v1.3.2`, `google-genai==1.75.0`, `httpx==0.28.1`)
+>
+> 설계 결정: `DESIGN_DECISIONS.md` DD-47 · UI 계약: `designs.md §22`
+>
+> 보존 불변조건: `provider_api_lifecycle_audit_report.md §5`의 Verified Healthy 항목(`delete_provider_atomic` 단일 트랜잭션 참조 재검사 및 409 보호, `provider_kind` 불변 422, `ProviderProfileRow` 수정 시 `created_at` 보존, `provider_urls.py` SSRF/Egress 기본 경계, `part.thought` 본문 제외, `apiError()` 422 `details` 보존, `#settings-panel` WS 무중단)은 전 단계에서 보존한다.
+
+### 19.5.1 P0 즉시 복구 계약 (`PROV-C01`, `PROV-C02`, `PROV-C05`, `PROV-H01`~`H03`, `PROV-H08` Key, `PROV-H10`, `PROV-M01`, `PROV-M05` temp)
+
+1. **Gemini 모델 인트로스펙션 및 Capability 정규화 (`PROV-C01`, `PROV-H02`)**
+   - `GeminiProvider._model_to_dict()`는 `google-genai==1.75.0`의 실제 필드인 `supported_actions`를 최우선 추출하고(`getattr(model, "supported_actions", None) or getattr(model, "supported_generation_methods", None) or []`), `thinking` 및 `max_temperature`도 함께 추출한다.
+   - `capability_mapper.map_gemini_model()`은 `supported_actions`를 우선 참조하며 다음 정규화를 적용한다:
+     - `display_name = raw_display_name or model_id` (`None`/빈 문자열 방어).
+     - `context_window_tokens`, `max_output_tokens`는 `<= 0` 또는 `None`일 때 `None`으로 정규화.
+     - `supports_json_mode`는 `gemini-1.5-*`, `gemini-2.*`, `gemini-3-*`, `gemini-flash-latest`, `gemini-pro-latest` 등 JSON 응답 지원 세대를 정확히 판정한다(`models/gemini-pro` 구형은 `False` 유지).
+     - 비채팅 모델(`*-image*`, `*-tts`, `embedding*`, `aqa` 등)은 채팅 모델 목록에서 제외한다.
+   - `GeminiProvider.get_model_capability()`는 `model_id`에 이미 `models/` 접두사가 있을 때 이중 접두사(`models/models/...`)를 붙이지 않는다.
+   - **계약 테스트 강제 규칙**: Gemini 모델 목록/매핑 테스트는 존재하지 않는 `supported_generation_methods`를 임의 부착한 `MagicMock()` 사용을 금지하며, 반드시 실제 `google.genai.types.Model.model_validate(...)` 또는 `_Model_from_mldev(...)` 인스턴스로 검증한다.
+
+2. **`fetch_models()` 단일 호출·오류 매핑·0건 경고·중복 제거 (`PROV-C02`, `PROV-H03`)**
+   - `ProviderService.fetch_models()`는 중복 `validate_connection()` 선행 호출을 제거하고 단일 `provider.list_models(profile)` 호출로 연결 검증과 모델 목록 조회를 수행한다.
+   - `ProviderApiError` 및 `ProviderConnectionError`는 404/500으로 뭉개지 않고 실제 HTTP 상태코드(`400`/`401`/`403`/`429`/`502`)와 안전한 실제 사유 메시지로 정확히 매핑한다.
+   - `list_models()` 결과가 `0`건이면 기존 `list[ModelCacheResponse]` 응답 계약 호환을 유지하되 경고 메타(예: `X-Chitchat-Warning` 응답 헤더)와 명확한 원인 안내(예: LM Studio 로드된 모델 확인 안내)를 제공하며, UI는 `0`건 시 초록 `success` 토스트 대신 `warning` 토스트를 표시한다.
+   - `ModelCacheRepository.replace_for_provider()`는 동일 배치 내 중복 `model_id`를 사전 dedup(또는 루프 내 `existing_by_model` 갱신)하여 `IntegrityError`(409) 전체 롤백을 방지한다.
+
+3. **API Key 저장·복구 및 `provider_urls.py` 정규화 (`PROV-H01`, `PROV-H08`, `PROV-M01`)**
+   - API Key 저장 시 앞뒤 공백·개행을 `api_key.strip()`으로 제거한다.
+   - 신규 `gemini`/`openrouter` 프로바이더 생성 시 빈 문자열·공백 전용 API Key는 HTTP `422`로 거부한다. `lm_studio`는 선택적 로컬 인증 토큰 저장을 허용한다(미입력 시 `secret_ref=None`).
+   - `save_provider()` 및 `delete_provider()`에서 롤백 백업용 `KeyStore.get_key()`가 `KeyStoreError`를 발생시키면 `previous_key = None`으로 폴백하여 손상된 `KeyStore` 상태에서도 새 API Key 재입력 및 프로바이더 삭제가 데드락에 빠지지 않게 한다.
+   - `provider_urls.py` 정규화 규칙:
+     - `gemini`: `None`, 공백 전용 문자열, 공식 Gemini API URL(`https://generativelanguage.googleapis.com` 및 하위 경로)은 `None`으로 정규화한다. 그 외 비공식 custom URL은 계속 HTTP `422`로 차단한다.
+     - `lm_studio`: loopback 전용·credential/query/fragment 차단 경계는 유지하되, 경로에 `/v1`이 누락된 경우 자동으로 `/v1`을 보정한다(예: `http://localhost:1234` → `http://localhost:1234/v1`).
+     - `openrouter`: 호스트명 비교를 대소문자 무시(`casefold`)로 정규화하여 공식 `https://openrouter.ai/api/v1`로 표준화한다.
+
+4. **Windows `KeyStore` 파일 락 및 임시 파일 정리 (`PROV-C05`, `PROV-M05`)**
+   - Windows(`os.name == "nt"`)에서 `KeyStore._lock()`은 `open(lock_path, "w")` 절단을 절대 수행하지 않는다. 파일이 존재하면 `"r+b"`, 없으면 `"a+b"`로 열어 최소 1바이트를 보장한 뒤, 매 락 획득 시도마다 `lock_file.seek(0)` → `msvcrt.locking(fileno, msvcrt.LK_NBLCK, 1)`을 수행하고 `finally` 해제 시 `lock_file.seek(0)` → `msvcrt.locking(fileno, msvcrt.LK_UNLCK, 1)`을 수행한다.
+   - `NamedTemporaryFile(delete=False)` 생성 후 예외 발생 시 `unlink(missing_ok=True)`로 잔여 임시 파일을 정리한다.
+
+### 19.5.2 P1 런타임 완결성 계약 (`PROV-C03`, `PROV-C04`, `PROV-H05`~`H09`, `PROV-M02`~`M05`)
+
+1. **`GeminiProvider` 네이티브 비동기(`client.aio`) · `HttpOptions` · `ThinkingConfig` (`PROV-C03`, `PROV-C04`, `PROV-H05`)**
+   - `asyncio.to_thread()` 동기 래핑을 폐지하고 `google-genai==1.75.0` 네이티브 비동기 API(`client.aio.models.list`, `client.aio.models.generate_content_stream`, `client.aio.models.generate_content`)로 전환한다.
+   - 클라이언트 생성 시 `HttpOptions(timeout=profile.timeout_seconds * 1000)`(밀리초 단위)을 전달하고 `try/finally: await client.aio.aclose()`(또는 `async with client.aio:`)로 `_httpx_client` 소켓 누수를 차단한다.
+   - `genai.errors.APIError`는 `ProviderApiError(status_code=e.code, ...)`로 변환하여 HTTP 상태코드 보존 및 400 컨텍스트 초과 재시도를 정상 동작시킨다.
+   - Gemini 기본 `supported_parameters`에서 미지원 `presence_penalty`/`frequency_penalty`를 제거하여 2.5/3.x 호출 시 HTTP 400 오류를 방지한다.
+   - `ThinkingConfig` 지원: Gemini 2.5/3.x Thinking 모델의 `usage["thoughts_token_count"]`를 수집하며, `PostTurnAnalyzer` 등 구조화 JSON 분석 호출 시 `thinking_budget=0` 적용 또는 Thinking 모델 출력 상한 `4096+` 확보로 사고 토큰 고갈(`MAX_TOKENS` 빈 응답/절단 JSON)을 방지한다.
+
+2. **OpenRouter · LM Studio 어댑터 보강 (`PROV-H02`, `PROV-H06`, `PROV-M02`)**
+   - OpenRouter: `output_modalities`에 `"text"`가 없는 비채팅 모델을 필터링하고, `context_length` 누락 시 `top_provider.context_length`로 폴백한다.
+   - OpenRouter & LM Studio SSE 파서: 미드-스트림 청크의 `data["error"]` 또는 `finish_reason == "error"`를 무음 무시하지 않고 `ProviderApiError`/`ProviderStreamError`로 즉시 발생시켜 절단 응답의 DB 커밋을 차단한다.
+   - LM Studio: 네이티브 `/api/v0/models`를 우선 조회해 실제 `loaded_context_length`를 추출하고 `embeddings` 모델을 제외하며, 미지원 시 `/v1/models`로 폴백한다. `secret_ref`가 존재하면 `Authorization: Bearer <token>` 헤더를 전달해 로컬 토큰 인증을 지원한다.
+
+3. **`Provider.enabled` 전 계층 강제 & 안전한 `delete_provider()` (`PROV-H09`, `PROV-M05`)**
+   - `ProviderCreateRequest` 및 `ProviderUpdateRequest`에 `enabled: bool = True`를 노출하고 UI 토글을 제공한다.
+   - `test_connection`, `fetch_models`, `VibeFillService`, `ChatService`, `PostTurnAnalyzer` 모든 소비 경로에서 `prov.enabled == False`이면 즉시 명시적 오류(HTTP 422 / WS 에러)로 차단한다.
+   - `delete_provider()`는 `delete_provider_atomic()` DB 삭제를 먼저 완료한 뒤 `KeyStore.delete_key()` 정리를 수행하며(KeyStore 정리 실패 시 경고 로깅, DB 상태 일관성 유지), 삭제된 프로바이더가 `UserPreferences.default_provider_id`로 설정되어 있으면 `None`으로 함께 정리한다.
+
+4. **`VibeFillService` Capability 준수 & `ChatService` 세분화 WS 오류 (`PROV-H07`, `PROV-H08`, `PROV-M03`, `PROV-M04`)**
+   - `VibeFillService`는 `validate_provider_base_url()` 검증, `prov.enabled` 검사, `model_cache` 기반 `max_output_tokens` 클램핑, `supports_json_mode == True` 시 `json_mode=True` 적용, 그리고 예외 클래스명만 반환하는 대신 안전하게 요약된 실제 오류 사유를 전달한다.
+   - `ChatService` → WebSocket 오류 계약은 모든 Provider 실패를 단일 `STREAM_FAILED`로 뭉개지 않고 상태코드/원인별 세분화 allowlist 코드 및 사용자 안내 메시지를 반환한다(비밀키·스택 트레이스 미노출):
+     - `PROVIDER_DISABLED`: 비활성 프로바이더 차단 안내
+     - `PROVIDER_AUTH_FAILED` (`401`/`403`): API Key 인증/권한 실패 안내
+     - `PROVIDER_PAYMENT_REQUIRED` (`402`): 크레딧/결제 한도 부족 안내
+     - `PROVIDER_MODEL_NOT_FOUND` (`404`): 모델 미존재/언로드 안내
+     - `PROVIDER_RATE_LIMITED` (`429`): 요청 한도 초과(잠시 후 재시도) 안내
+     - `PROVIDER_BAD_REQUEST` (`400`): 요청 파라미터/컨텍스트 길이 초과 안내
+     - `PROVIDER_CONNECTION_FAILED` / `PROVIDER_TIMEOUT` / `PROVIDER_KEY_REQUIRED`: 연결 실패·시간 초과·API Key 누락 안내 (`STREAM_CANCELLED`/`STREAM_FAILED` 유지)
+
+### 19.5.3 P2 온보딩 & 캐시 메타데이터 계약 (`PROV-H04`, `PROV-H11`, `PROV-M06`, `PROV-M07`)
+
+- `ModelCacheResponse` 확장 필드: `fetched_at: datetime | None`, `is_expired: bool`, `supported_parameters: list[str]`, `supports_json_mode: bool`, `is_thinking: bool`을 API 응답에 노출한다.
+- `PUT /api/model-profiles/{id}` 24h TTL 완화: 신규 생성(`POST /api/model-profiles`)은 24시간 캐시 TTL 검증을 유지하되, 기존 모델 프로필 수정(`PUT`)에서 동일 `model_id`가 `model_cache`에 존재하면 24시간 경과만으로 파라미터 수정을 422 차단하지 않는다(UI에는 만료 배지와 인라인 `[모델 새로고침]` CTA 제공).
+- DB FK 인덱스 보강: Alembic 마이그레이션으로 `model_profiles(provider_profile_id)`와 `chat_profiles(model_profile_id)` FK 인덱스를 추가한다.
+- 프론트엔드 온보딩·동적 폼·검색 피커·구조화 파라미터 UI 계약은 `designs.md §22`를 단일 진실원으로 따른다.
+
+---
+
 ## 20. 프로젝트 페르소나 정의
 
 Note to AI Agent: 이 문서를 읽는 즉시, 당신은 아래의 페르소나로 행동해야 한다.

@@ -1392,3 +1392,45 @@ Round 2 독립 감사에서 Round 1 Critical 8건은 근본 해소(Critical 0건
 
 - `FD-10`×`FD-11` 스냅샷·기억·재분석 경계, 3사 Provider Post-History 및 400 오버플로 재시도, Dark Mode 대비와 키보드 접근성 결함이 닫힌 계약으로 해소된다.
 - 최종 릴리스 판정은 본 Polish Pass 완료 후 별도 읽기 전용 독립 재감사에서 확정한다.
+
+---
+
+## DD-47: 프로바이더 · 모델 조회 · API 라이프사이클 리메디에이션 (P0 ~ P2, `PROV-C01` ~ `PROV-M07`)
+
+### 상태
+
+Accepted — P0 ~ P2 구현 기준 (`spec.md §19.5`, `designs.md §22`; 근거: `docs/remediation/provider_api_lifecycle_audit_report.md`).
+
+### 배경
+
+`v1.3.2` 실사용 검증 및 심층 감사에서 `google-genai==1.75.0`의 `types.Model`이 `supported_actions` 필드를 사용함에도 기존 코드가 구형 `supported_generation_methods`만 읽어 Gemini `모델 가져오기`가 100% 0건 탈락하는 치명 결함(`PROV-C01`)이 확인되었다. 이와 함께 `fetch_models()` 이중 호출·0건 침묵 200 성공·404/500 오분류(`PROV-C02`), Gemini 2.5/3.x Thinking 토큰 고갈(`PROV-C03`), `genai.Client` 소켓 누수 및 `to_thread` 좀비 스레드(`PROV-C04`), Windows `msvcrt.locking` 파일 절단/바이트 오프셋 파손(`PROV-C05`), `KeyStore` 손상 복구 데드락 및 `delete_provider()` 키 선삭제 위험(`PROV-H01`, `PROV-M05`), 24h TTL 수정 차단(`PROV-H04`)이 식별되었다.
+
+### 결정
+
+1. **Gemini `supported_actions` + 네이티브 비동기 `client.aio` + `HttpOptions(timeout=ms)` (`PROV-C01`, `PROV-C04`, `PROV-H05`)**:
+   - `_model_to_dict()`와 `map_gemini_model()`은 `supported_actions`를 최우선 참조하고 `supported_generation_methods`는 레거시 폴백으로만 둔다.
+   - `asyncio.to_thread()` 동기 호출 대신 `google-genai==1.75.0` 네이티브 비동기 `client.aio.models.*`와 `HttpOptions(timeout=profile.timeout_seconds * 1000)`(ms 단위), `await client.aio.aclose()` 정리를 채택한다.
+   - Gemini 모델 목록 테스트는 가짜 `MagicMock`을 금지하고 실제 `google.genai.types.Model.model_validate(...)` / `_Model_from_mldev(...)` 인스턴스를 의무화한다.
+2. **Gemini 2.5/3.x `ThinkingConfig` 제어 (`PROV-C03`)**:
+   - `usage["thoughts_token_count"]`를 수집하고, `PostTurnAnalyzer` 등 구조화 JSON 후처리 호출에서는 `thinking_budget=0` 적용 또는 Thinking 모델 출력 상한 `4096+` 확보를 강제하여 사고 토큰이 `max_output_tokens`를 고갈시키는 빈 응답·절단 JSON을 방지한다.
+3. **Windows `msvcrt.locking` `"r+b"`/`"a+b"` + `seek(0)` 1-byte 고정 락 (`PROV-C05`)**:
+   - Windows(`os.name == "nt"`)에서 `open(lock_path, "w")` 절단을 폐지하고 존재 시 `"r+b"`, 부재 시 `"a+b"`로 열어 최소 1바이트를 확보한 뒤 획득·해제 모두 `seek(0)` 기준 바이트 0의 1바이트만 잠금/해제한다. 임시 파일은 예외 시 `unlink(missing_ok=True)`로 정리한다.
+4. **DB 선삭제 `delete_provider()` + `KeyStore` 후정리 + `default_provider_id` 정리 (`PROV-H01`, `PROV-M05`)**:
+   - `delete_provider()`는 참조 검사 포함 DB 원자 삭제(`delete_provider_atomic()`)를 먼저 커밋한 뒤 `KeyStore.delete_key()`를 호출한다(KeyStore 정리 실패는 경고 로깅 처리). 또한 삭제된 프로바이더 ID가 `UserPreferences.default_provider_id`에 남아 있으면 `None`으로 함께 정리한다. 손상된 `KeyStore`에서 백업 `get_key()` 실패 시 `previous_key = None` 폴백을 허용해 복구 데드락을 해소한다.
+5. **`PUT /api/model-profiles/{id}` 24h TTL 편집 완화 및 `ModelCacheResponse` 메타 확장 (`PROV-H04`, `PROV-H11`)**:
+   - 신규 프로필 생성(`POST`)의 24시간 TTL 검증은 유지하되, 기존 프로필의 파라미터 수정(`PUT`)에서 동일 `model_id`가 `model_cache`에 존재하면 TTL 경과만으로 422 차단하지 않는다.
+   - `ModelCacheResponse`에 `fetched_at`, `is_expired`, `supported_parameters`, `supports_json_mode`, `is_thinking`을 노출해 UI가 인라인 새로고침·검색 피커·지원 파라미터 구조화 폼(+고급 JSON 토글)을 제공할 수 있게 한다.
+
+### 대안과 기각 사유
+
+| 대안 | 기각 사유 |
+|---|---|
+| `GeminiProvider`에 동기 `genai.Client` + `asyncio.to_thread()` 유지 | WS 취소·타임아웃 시 워커 스레드 내부 블로킹 HTTP I/O를 중단할 수 없고, `close()` 누락 시 `_httpx_client` 소켓이 매 턴 누수됨. |
+| `delete_provider()`에서 `KeyStore.delete_key()` 선행 후 DB 삭제 | DB 삭제가 참조 충돌(409)이나 예외로 실패할 때 이미 삭제된 API Key가 복구 불가능하게 유실되거나 손상 KeyStore에서 삭제가 500 데드락에 빠짐. |
+| `PUT /api/model-profiles/{id}`에서도 24h TTL 422 엄격 차단 유지 | 사용자가 하루 전 세팅한 모델의 `temperature`만 조정하려 해도 강제 모델 재조회 없이는 저장이 실패해 "한번 세팅하면 원활히 사용" 경험을 훼손함. |
+| Windows `KeyStore`에서 `open(lock_path, "w")` 유지 | 타 프로세스가 락 보유 중일 때 `"w"` 트렁케이트 자체가 `PermissionError`를 즉시 발생시켜 재시도 루프에 진입하지 못하고 크래시함. |
+
+### 결과
+
+- Gemini 2.5/3.x 모델 조회·스트리밍·후처리 분석, OpenRouter/LM Studio 오류 표면화, Windows `KeyStore` 동시성 안전성, 3사 온보딩 UI가 단일 계약으로 닫힌다.
+- 모든 P0~P2 검증 결과는 `docs/remediation/provider_api_lifecycle_evidence.md`에 코더 검증으로 기록하며, 최종 독립 재감사 전까지 독립 PASS를 선기재하지 않는다.

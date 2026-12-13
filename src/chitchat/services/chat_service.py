@@ -31,7 +31,7 @@ from chitchat.domain.prompt_blocks import AssembledPrompt, estimate_tokens
 from chitchat.domain.provider_contracts import (
     ChatCompletionMessage, ChatCompletionRequest, ChatSessionStatus, ModelGenerationSettings,
 )
-from chitchat.providers.base import ProviderApiError, ProviderError
+from chitchat.providers.base import ProviderApiError, ProviderConnectionError, ProviderError
 from chitchat.providers.registry import ProviderRegistry
 from chitchat.secrets.key_store import KeyStore, KeyStoreError
 from chitchat.domain.scene import SceneState
@@ -45,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 class SessionConflictError(Exception):
     """세션이 스트리밍 중이거나 CAS revision/version 충돌이 발생한 경우(HTTP 409)."""
+
+
+class ProviderDisabledError(Exception):
+    """비활성화된 Provider가 런타임 호출된 경우(PROV-H09)."""
 
 POST_TURN_TIMEOUT_SECONDS = 30.0
 
@@ -522,16 +526,18 @@ class ChatService:
             if not mp:
                 raise ValueError("ModelProfile을 찾을 수 없습니다")
 
-            # Provider 로드
+            # Provider 로드 (PROV-H09: 비활성화 차단)
             prov = self._repos.providers.get_by_id(mp.provider_profile_id)
             if not prov:
                 raise ValueError("Provider를 찾을 수 없습니다")
+            if not prov.enabled:
+                raise ProviderDisabledError("Provider가 비활성화되어 있습니다.")
 
-            # API Key 조회
+            # API Key 조회 (PROV-M02: LM Studio도 secret_ref 존재 시 로컬 토큰 로드)
             api_key: str | None = None
-            if prov.provider_kind != "lm_studio" and prov.secret_ref:
+            if prov.secret_ref:
                 api_key = self._key_store.get_key(prov.id, prov.provider_kind)
-                if api_key is None:
+                if api_key is None and prov.provider_kind != "lm_studio":
                     raise KeyStoreError(
                         "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
                         "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
@@ -564,13 +570,15 @@ class ChatService:
             else:
                 max_output = max(1, raw_max_output)
 
-            try:
-                raw_supported = json.loads(capability.supported_parameters_json or "[]")
-                supported_params: set[str] = {
-                    str(p) for p in raw_supported if isinstance(p, str)
-                } if isinstance(raw_supported, list) else set()
-            except (json.JSONDecodeError, TypeError):
-                supported_params = set()
+            # PROV-M03: supported_parameters_json == "[]"인 모델은 빈 집합을 엄격 적용(미파싱 시에만 None)
+            supported_params: set[str] | None = None
+            if capability.supported_parameters_json:
+                try:
+                    raw_supported = json.loads(capability.supported_parameters_json)
+                    if isinstance(raw_supported, list):
+                        supported_params = {str(p) for p in raw_supported if isinstance(p, str)}
+                except (json.JSONDecodeError, TypeError):
+                    supported_params = None
 
             # Provider 프로필 데이터
             from chitchat.domain.provider_contracts import ProviderProfileData
@@ -586,7 +594,7 @@ class ChatService:
                 if k == "max_output_tokens":
                     filtered_settings[k] = max_output
                     continue
-                if supported_params and k not in supported_params:
+                if supported_params is not None and k not in supported_params:
                     continue
                 filtered_settings[k] = v
             filtered_settings["max_output_tokens"] = max_output
@@ -700,13 +708,32 @@ class ChatService:
                 self._transition(session, "stopped")
             on_error("스트리밍이 취소되었습니다.")
         except Exception as exc:
-            # 에러 발생 → streaming → failed
+            # 에러 발생 → streaming → failed (PROV-H08/H09: 원인별 안전한 사용자 메시지 세분화)
             logger.error("스트리밍 실패: %s", type(exc).__name__)
             session = self._repos.chat_sessions.get_by_id(session_id)
             if session and session.status == "streaming":
                 self._transition(session, "failed")
             if isinstance(exc, KeyStoreError):
                 on_error("Provider API Key 설정을 확인해주세요.")
+            elif isinstance(exc, ProviderDisabledError):
+                on_error("Provider가 비활성화되어 있습니다. 공급자 설정에서 활성화하세요.")
+            elif isinstance(exc, ProviderConnectionError):
+                on_error("공급자 서버에 연결할 수 없습니다. 네트워크 또는 LM Studio 서버 실행 상태를 확인해주세요.")
+            elif isinstance(exc, ProviderApiError):
+                if exc.status_code in (401, 403):
+                    on_error("API Key 인증에 실패했습니다(401/403). 공급자 설정에서 API Key와 권한을 확인해주세요.")
+                elif exc.status_code == 402:
+                    on_error("공급자 크레딧 또는 잔액이 부족합니다(402). 결제/잔액을 확인해주세요.")
+                elif exc.status_code == 404:
+                    on_error("선택한 모델을 공급자에서 찾을 수 없습니다(404). 모델 목록을 새로고침해주세요.")
+                elif exc.status_code == 429:
+                    on_error("요청 한도를 초과했습니다(429). 잠시 후 다시 시도해주세요.")
+                elif exc.status_code == 400:
+                    on_error("요청 파라미터 또는 컨텍스트 길이 오류(400)가 발생했습니다. 모델 설정을 확인해주세요.")
+                else:
+                    on_error("AI 스트리밍 처리에 실패했습니다.")
+            elif isinstance(exc, TimeoutError):
+                on_error("AI 응답이 시간 초과되었습니다. 타임아웃 설정이나 네트워크 상태를 확인해주세요.")
             else:
                 on_error("AI 스트리밍 처리에 실패했습니다.")
 

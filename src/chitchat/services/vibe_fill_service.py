@@ -39,10 +39,27 @@ from chitchat.domain.vibe_fill import (
     parse_vibe_response,
     parse_world_response,
 )
+from chitchat.providers.base import ProviderApiError, ProviderConnectionError, ProviderError
 from chitchat.providers.registry import ProviderRegistry
-from chitchat.secrets.key_store import KeyStore
+from chitchat.secrets.key_store import KeyStore, KeyStoreError
+from chitchat.security.provider_urls import validate_provider_base_url
 
 logger = logging.getLogger(__name__)
+
+
+def _format_vibe_error(exc: Exception) -> str:
+    """PROV-H07: VibeFill 예외를 클래스명만 남기지 않고 사용자가 조치할 수 있는 안전한 사유로 요약한다."""
+    if isinstance(exc, ProviderApiError):
+        prefix = f"HTTP {exc.status_code}" if exc.status_code else "API 오류"
+        msg = " ".join(str(exc).split())[:220]
+        return f"LLM 호출 실패 ({prefix}): {msg}"
+    if isinstance(exc, ProviderConnectionError):
+        return f"공급자 연결 실패: {' '.join(str(exc).split())[:220]}"
+    if isinstance(exc, (ProviderError, KeyStoreError, ValueError)):
+        return f"LLM 호출 실패: {' '.join(str(exc).split())[:220]}"
+    if isinstance(exc, TimeoutError):
+        return "LLM 응답 시간이 초과되었습니다. 공급자 타임아웃 또는 네트워크 상태를 확인하세요."
+    return f"LLM 호출 실패: {type(exc).__name__}"
 
 
 class VibeReferenceValidationError(ValueError):
@@ -102,6 +119,81 @@ class VibeFillService:
             raise ValueError("Provider가 의미 있는 JSON 응답을 반환하지 않았습니다.")
         return full_text
 
+    def _prepare_runtime_config(
+        self,
+        provider_profile_id: str,
+        model_id: str,
+        default_max_output: int,
+    ) -> tuple[ProviderProfileData, str | None, ModelGenerationSettings, bool, int | None] | str:
+        """PROV-H07/H09/M04: Provider 활성 상태·URL 검증·API Key·model_cache capability 제약을 일괄 해석한다."""
+        prov = self._repos.providers.get_by_id(provider_profile_id)
+        if not prov:
+            return f"Provider를 찾을 수 없습니다: {provider_profile_id}"
+        if not prov.enabled:
+            return "Provider가 비활성화되어 있습니다. 공급자 설정에서 활성화한 뒤 다시 시도하세요."
+
+        raw_base_url = prov.base_url if isinstance(prov.base_url, str) else None
+        try:
+            validated_url = validate_provider_base_url(prov.provider_kind, raw_base_url)
+        except ValueError as exc:
+            return f"Provider URL 설정이 유효하지 않습니다: {exc}"
+
+        api_key: str | None = None
+        if prov.secret_ref:
+            try:
+                api_key = self._key_store.get_key(provider_profile_id, prov.provider_kind)
+            except KeyStoreError as exc:
+                return f"API Key 조회 실패: {exc}"
+            if not api_key and prov.provider_kind != "lm_studio":
+                return (
+                    "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
+                    "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
+                )
+
+        model_cache_repo = getattr(self._repos, "model_cache", None)
+        capability = (
+            model_cache_repo.get_by_provider_model(provider_profile_id, model_id)
+            if model_cache_repo is not None
+            else None
+        )
+        max_out = default_max_output
+        temperature: float | None = 0.7
+        use_json_mode = False
+        thinking_budget: int | None = None
+
+        if capability is not None:
+            if capability.max_output_tokens is not None:
+                max_out = max(1, min(default_max_output, capability.max_output_tokens))
+            use_json_mode = bool(capability.supports_json_mode)
+            try:
+                parsed_params = json.loads(capability.supported_parameters_json)
+                if isinstance(parsed_params, list):
+                    supported_set = {str(p) for p in parsed_params if isinstance(p, str)}
+                    if "temperature" not in supported_set:
+                        temperature = None
+            except (json.JSONDecodeError, TypeError):
+                pass
+            if prov.provider_kind == "gemini":
+                mid_lower = model_id.casefold()
+                if mid_lower.startswith("gemini-2.5-flash"):
+                    thinking_budget = 0
+
+        kind = cast(ProviderKind, prov.provider_kind)
+        profile_data = ProviderProfileData(
+            id=prov.id,
+            name=prov.name,
+            provider_kind=kind,
+            base_url=validated_url,
+            secret_ref=prov.secret_ref,
+            enabled=bool(prov.enabled),
+            timeout_seconds=prov.timeout_seconds,
+        )
+        settings = ModelGenerationSettings(
+            temperature=temperature,
+            max_output_tokens=max_out,
+        )
+        return profile_data, api_key, settings, use_json_mode, thinking_budget
+
     async def generate_persona(
         self,
         vibe_text: str,
@@ -122,26 +214,10 @@ class VibeFillService:
         Returns:
             VibeFillResult — success=True이면 10개 content section이 검증됨.
         """
-        # Provider 프로필 로드
-        prov = self._repos.providers.get_by_id(provider_profile_id)
-        if not prov:
-            return VibeFillResult(
-                success=False,
-                error=f"Provider를 찾을 수 없습니다: {provider_profile_id}",
-            )
-
-        # API Key 로드 — KeyStore는 (provider_profile_id, provider_kind)를 받는다
-        api_key: str | None = None
-        if prov.secret_ref:
-            api_key = self._key_store.get_key(provider_profile_id, prov.provider_kind)
-            if not api_key:
-                return VibeFillResult(
-                    success=False,
-                    error=(
-                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
-                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
-                    ),
-                )
+        prepared = self._prepare_runtime_config(provider_profile_id, model_id, default_max_output=8192)
+        if isinstance(prepared, str):
+            return VibeFillResult(success=False, error=prepared)
+        profile_data, api_key, settings, use_json_mode, thinking_budget = prepared
 
         # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
         output_lang = output_language or UserPreferences.instance().vibe_output_language
@@ -152,49 +228,33 @@ class VibeFillService:
             ChatCompletionMessage(role="user", content=build_vibe_prompt(vibe_text)),
         ]
 
-        # 생성 설정: 낮은 temperature로 안정적인 JSON 생성
-        settings = ModelGenerationSettings(
-            temperature=0.7,
-            max_output_tokens=8192,
-        )
-
         request = ChatCompletionRequest(
             provider_profile_id=provider_profile_id,
             model_id=model_id,
             settings=settings,
             messages=messages,
             stream=True,
+            json_mode=use_json_mode,
+            thinking_budget=thinking_budget,
         )
 
         # Provider adapter로 스트리밍 호출 → 전체 응답 수집
-        # DB의 provider_kind는 str이지만, 레지스트리는 Literal 타입을 요구
-        kind = cast(ProviderKind, prov.provider_kind)
         try:
-            adapter = self._providers.get(kind)
-            profile_data = ProviderProfileData(
-                id=prov.id,
-                name=prov.name,
-                provider_kind=kind,
-                base_url=prov.base_url,
-                secret_ref=prov.secret_ref,
-                enabled=bool(prov.enabled),
-                timeout_seconds=prov.timeout_seconds,
-            )
-
+            adapter = self._providers.get(profile_data.provider_kind)
             full_text = await self._collect_stream(
                 adapter, profile_data, request, api_key,
             )
 
             logger.info(
                 "Vibe Fill LLM 응답 수신 완료: %d 글자, provider=%s, model=%s",
-                len(full_text), prov.provider_kind, model_id,
+                len(full_text), profile_data.provider_kind, model_id,
             )
 
         except Exception as e:
             logger.exception("Vibe Fill LLM 호출 실패")
             return VibeFillResult(
                 success=False,
-                error=f"LLM 호출 실패: {type(e).__name__}",
+                error=_format_vibe_error(e),
             )
 
         # JSON 파싱
@@ -298,26 +358,10 @@ class VibeFillService:
         # 사용자 메시지 조립
         user_msg = build_lore_prompt(vibe_text, persona_sheet, existing_entries or None)
 
-        # Provider 프로필 로드
-        prov = self._repos.providers.get_by_id(provider_profile_id)
-        if not prov:
-            return LoreFillResult(
-                success=False,
-                error=f"Provider를 찾을 수 없습니다: {provider_profile_id}",
-            )
-
-        # API Key 로드
-        api_key: str | None = None
-        if prov.secret_ref:
-            api_key = self._key_store.get_key(provider_profile_id, prov.provider_kind)
-            if not api_key:
-                return LoreFillResult(
-                    success=False,
-                    error=(
-                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
-                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
-                    ),
-                )
+        prepared = self._prepare_runtime_config(provider_profile_id, model_id, default_max_output=4096)
+        if isinstance(prepared, str):
+            return LoreFillResult(success=False, error=prepared)
+        profile_data, api_key, settings, use_json_mode, thinking_budget = prepared
 
         # [v0.3.0] 사용자 설정의 vibe_output_language로 출력 언어 적용
         output_lang = output_language or UserPreferences.instance().vibe_output_language
@@ -328,48 +372,33 @@ class VibeFillService:
             ChatCompletionMessage(role="user", content=user_msg),
         ]
 
-        # 생성 설정: 로어 엔트리는 배열이므로 충분한 토큰 허용
-        settings = ModelGenerationSettings(
-            temperature=0.7,
-            max_output_tokens=4096,
-        )
-
         request = ChatCompletionRequest(
             provider_profile_id=provider_profile_id,
             model_id=model_id,
             settings=settings,
             messages=messages,
             stream=True,
+            json_mode=use_json_mode,
+            thinking_budget=thinking_budget,
         )
 
         # Provider adapter로 스트리밍 호출
-        kind = cast(ProviderKind, prov.provider_kind)
         try:
-            adapter = self._providers.get(kind)
-            profile_data = ProviderProfileData(
-                id=prov.id,
-                name=prov.name,
-                provider_kind=kind,
-                base_url=prov.base_url,
-                secret_ref=prov.secret_ref,
-                enabled=bool(prov.enabled),
-                timeout_seconds=prov.timeout_seconds,
-            )
-
+            adapter = self._providers.get(profile_data.provider_kind)
             full_text = await self._collect_stream(
                 adapter, profile_data, request, api_key,
             )
 
             logger.info(
                 "Lore Fill LLM 응답 수신 완료: %d 글자, provider=%s, model=%s",
-                len(full_text), prov.provider_kind, model_id,
+                len(full_text), profile_data.provider_kind, model_id,
             )
 
         except Exception as e:
             logger.exception("Lore Fill LLM 호출 실패")
             return LoreFillResult(
                 success=False,
-                error=f"LLM 호출 실패: {type(e).__name__}",
+                error=_format_vibe_error(e),
             )
 
         # JSON 배열 파싱
@@ -462,45 +491,11 @@ class VibeFillService:
         # 로어북 요약 조립 (선택)
         lore_summaries = self._build_lore_summaries(lorebook_ids or []) if lorebook_ids else None
 
-        # Provider 프로필 로드
-        prov = self._repos.providers.get_by_id(provider_profile_id)
-        if not prov:
-            return WorldFillResult(
-                success=False,
-                error=f"Provider를 찾을 수 없습니다: {provider_profile_id}",
-            )
-
-        # API Key 로드
-        api_key: str | None = None
-        if prov.secret_ref:
-            api_key = self._key_store.get_key(provider_profile_id, prov.provider_kind)
-            if not api_key:
-                return WorldFillResult(
-                    success=False,
-                    error=(
-                        "보안 저장소 업그레이드로 인해 기존 API Key가 유실되었거나 마이그레이션이 필요합니다. "
-                        "Provider 설정 화면에서 API Key를 다시 입력하고 저장해주세요."
-                    ),
-                )
-
-        # Provider adapter 준비
-        kind = cast(ProviderKind, prov.provider_kind)
-        adapter = self._providers.get(kind)
-        profile_data = ProviderProfileData(
-            id=prov.id,
-            name=prov.name,
-            provider_kind=kind,
-            base_url=prov.base_url,
-            secret_ref=prov.secret_ref,
-            enabled=bool(prov.enabled),
-            timeout_seconds=prov.timeout_seconds,
-        )
-
-        # 생성 설정
-        settings = ModelGenerationSettings(
-            temperature=0.7,
-            max_output_tokens=4096,
-        )
+        prepared = self._prepare_runtime_config(provider_profile_id, model_id, default_max_output=4096)
+        if isinstance(prepared, str):
+            return WorldFillResult(success=False, error=prepared)
+        profile_data, api_key, settings, use_json_mode, thinking_budget = prepared
+        adapter = self._providers.get(profile_data.provider_kind)
 
         # 연쇄 생성: 청크별 LLM 호출
         all_entries: list[dict[str, Any]] = []
@@ -542,6 +537,8 @@ class VibeFillService:
                 settings=settings,
                 messages=messages,
                 stream=True,
+                json_mode=use_json_mode,
+                thinking_budget=thinking_budget,
             )
 
             # LLM 스트리밍 호출
@@ -560,7 +557,7 @@ class VibeFillService:
                 logger.exception("World Fill 청크 %d LLM 호출 실패", chunk_idx + 1)
                 return WorldFillResult(
                     success=False,
-                    error=f"LLM 호출 실패 (청크 {chunk_idx + 1}): {type(e).__name__}",
+                    error=f"청크 {chunk_idx + 1}/{total_chunks} {_format_vibe_error(e)}",
                     raw_response="\n---\n".join(raw_responses),
                 )
 

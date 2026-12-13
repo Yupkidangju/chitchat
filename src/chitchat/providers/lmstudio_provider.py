@@ -13,6 +13,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -51,24 +52,36 @@ class LMStudioProvider:
         """Provider 프로필에서 base_url을 결정한다."""
         return validate_provider_base_url("lm_studio", profile.base_url) or _DEFAULT_BASE_URL
 
+    @staticmethod
+    def _get_headers(api_key: str | None) -> dict[str, str]:
+        """PROV-M02: 선택적 로컬 Bearer 토큰을 헤더에 포함한다."""
+        headers = {"Content-Type": "application/json"}
+        if api_key and api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        return headers
+
+    @staticmethod
+    def _get_api_v0_models_url(base_url: str) -> str:
+        """LM Studio 네이티브 /api/v0/models 엔드포인트 URL을 계산한다."""
+        parsed = urlsplit(base_url)
+        return urlunsplit((parsed.scheme, parsed.netloc, "/api/v0/models", "", ""))
+
     async def validate_connection(
         self,
         profile: ProviderProfileData,
         api_key: str | None = None,
     ) -> ProviderHealth:
-        """LM Studio 서버 연결 상태를 확인한다.
-
-        LM Studio는 API Key가 필요 없으므로 api_key 파라미터는 무시된다.
-        """
+        """LM Studio 서버 연결 상태를 확인한다. (선택적 로컬 토큰 전달 지원)"""
         checked_at = datetime.now(timezone.utc).isoformat()
         base_url = self._get_base_url(profile)
+        headers = self._get_headers(api_key)
         start = time.monotonic()
 
         try:
             async with httpx.AsyncClient(
-                timeout=profile.timeout_seconds, follow_redirects=False,
+                timeout=profile.timeout_seconds, follow_redirects=False, trust_env=False,
             ) as client:
-                resp = await client.get(f"{base_url}/models")
+                resp = await client.get(f"{base_url}/models", headers=headers)
                 latency = int((time.monotonic() - start) * 1000)
 
                 if resp.status_code == 200:
@@ -113,16 +126,38 @@ class LMStudioProvider:
         profile: ProviderProfileData,
         api_key: str | None = None,
     ) -> list[ModelCapability]:
-        """LM Studio에 로딩된 모델 목록을 조회한다."""
+        """LM Studio에 로딩된 모델 목록을 조회한다. (PROV-M02: /api/v0/models 우선, /v1/models 폴백)"""
         base_url = self._get_base_url(profile)
+        headers = self._get_headers(api_key)
+        v0_url = self._get_api_v0_models_url(base_url)
 
         try:
             async with httpx.AsyncClient(
-                timeout=profile.timeout_seconds, follow_redirects=False,
+                timeout=profile.timeout_seconds, follow_redirects=False, trust_env=False,
             ) as client:
-                resp = await client.get(f"{base_url}/models")
-                resp.raise_for_status()
-                data = resp.json().get("data", [])
+                data: list[dict[str, object]] | None = None
+                try:
+                    v0_resp = await client.get(v0_url, headers=headers)
+                    if v0_resp.status_code == 200:
+                        v0_json = v0_resp.json()
+                        v0_data = v0_json.get("data") if isinstance(v0_json, dict) else None
+                        if isinstance(v0_data, list):
+                            # 임베딩 모델 제외
+                            data = [
+                                m for m in v0_data
+                                if isinstance(m, dict) and str(m.get("type") or "").casefold() != "embeddings"
+                            ]
+                except httpx.ConnectError:
+                    raise
+                except Exception:
+                    data = None
+
+                if data is None:
+                    resp = await client.get(f"{base_url}/models", headers=headers)
+                    resp.raise_for_status()
+                    v1_json = resp.json()
+                    raw_v1 = v1_json.get("data", []) if isinstance(v1_json, dict) else []
+                    data = [m for m in raw_v1 if isinstance(m, dict)]
 
             capabilities = [map_lmstudio_model(m) for m in data]
             logger.info("LM Studio 모델 %d개 조회 완료.", len(capabilities))
@@ -132,6 +167,12 @@ class LMStudioProvider:
             raise ProviderConnectionError(
                 f"LM Studio 서버에 연결할 수 없습니다: {base_url}",
                 provider_kind="lm_studio",
+            ) from e
+        except httpx.HTTPStatusError as e:
+            raise ProviderApiError(
+                f"LM Studio 모델 목록 조회 실패: HTTP {e.response.status_code}",
+                provider_kind="lm_studio",
+                status_code=e.response.status_code,
             ) from e
         except Exception as e:
             raise ProviderApiError(
@@ -183,25 +224,30 @@ class LMStudioProvider:
             body["temperature"] = settings.temperature
         if settings.top_p is not None:
             body["top_p"] = settings.top_p
+        if settings.top_k is not None:
+            body["top_k"] = settings.top_k
         if settings.max_output_tokens:
             body["max_tokens"] = settings.max_output_tokens
         if settings.presence_penalty is not None:
             body["presence_penalty"] = settings.presence_penalty
         if settings.frequency_penalty is not None:
             body["frequency_penalty"] = settings.frequency_penalty
+        if settings.seed is not None:
+            body["seed"] = settings.seed
         if settings.stop:
             body["stop"] = settings.stop
         if request.json_mode:
             body["response_format"] = {"type": "json_object"}
 
+        headers = self._get_headers(api_key)
         try:
             async with httpx.AsyncClient(
-                timeout=profile.timeout_seconds, follow_redirects=False,
+                timeout=profile.timeout_seconds, follow_redirects=False, trust_env=False,
             ) as client:
                 if not request.stream:
                     resp = await client.post(
                         f"{base_url}/chat/completions",
-                        headers={"Content-Type": "application/json"},
+                        headers=headers,
                         json=body,
                     )
                     resp.raise_for_status()
@@ -224,14 +270,14 @@ class LMStudioProvider:
                 async with client.stream(
                     "POST",
                     f"{base_url}/chat/completions",
-                    headers={"Content-Type": "application/json"},
+                    headers=headers,
                     json=body,
                 ) as resp:
                     resp.raise_for_status()
                     async for line in resp.aiter_lines():
-                        if not line.startswith("data: "):
+                        if not line.startswith("data:"):
                             continue
-                        data_str = line[len("data: "):]
+                        data_str = line[5:].lstrip()
                         if data_str.strip() == "[DONE]":
                             break
 
@@ -239,6 +285,23 @@ class LMStudioProvider:
                             data = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+
+                        # PROV-H06: SSE 미드-스트림 error 객체 감지 시 즉시 예외 전파
+                        err_obj = data.get("error")
+                        if err_obj:
+                            if isinstance(err_obj, dict):
+                                raw_code = err_obj.get("code")
+                                status_code = raw_code if isinstance(raw_code, int) else None
+                                msg = str(err_obj.get("message") or err_obj)[:240]
+                                raise ProviderApiError(
+                                    f"LM Studio 스트리밍 오류: {msg}",
+                                    provider_kind="lm_studio",
+                                    status_code=status_code,
+                                )
+                            raise ProviderStreamError(
+                                f"LM Studio 스트리밍 오류: {str(err_obj)[:240]}",
+                                provider_kind="lm_studio",
+                            )
 
                         choices = data.get("choices") or []
                         usage = data.get("usage")
@@ -257,6 +320,11 @@ class LMStudioProvider:
                         delta = choice.get("delta") or {}
                         content = delta.get("content", "")
                         finish_reason = choice.get("finish_reason")
+                        if finish_reason == "error":
+                            raise ProviderStreamError(
+                                "LM Studio 스트리밍 도중 오류가 발생했습니다.",
+                                provider_kind="lm_studio",
+                            )
 
                         yield ChatStreamChunk(
                             delta=content or "",
@@ -265,6 +333,8 @@ class LMStudioProvider:
                             raw=data,
                         )
 
+        except (ProviderApiError, ProviderConnectionError, ProviderStreamError):
+            raise
         except httpx.HTTPStatusError as e:
             # R2-H06: HTTP 상태코드와 안전하게 요약된 에러 메시지를 담은 ProviderApiError 전파
             summary = await _summarize_http_error(e.response)

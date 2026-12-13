@@ -357,19 +357,23 @@ async function showVibeFillForm(signal) {
   modal.innerHTML = '<div class="modal-content card"><p style="color: var(--text-secondary);">로딩 중...</p></div>';
 
   try {
-    const providers = await apiGet('/providers', { signal });
+    const [allProviders, modelProfiles] = await Promise.all([
+      apiGet('/providers', { signal }),
+      apiGet('/model-profiles', { signal }).catch(() => []),
+    ]);
     if (signal?.aborted || !modal.isConnected) return;
+
+    const providers = allProviders.filter(p => p.enabled !== false);
     const providerModels = {};
-    for (const prov of providers) {
+    await Promise.all(providers.map(async (prov) => {
       try {
         const models = await apiGet(`/providers/${prov.id}/models`, { signal });
-        if (signal?.aborted || !modal.isConnected) return;
-        providerModels[prov.id] = models;
-      } catch (err) {
-        if (err.name === 'AbortError' || signal?.aborted) return;
+        providerModels[prov.id] = Array.isArray(models) ? models : [];
+      } catch {
         providerModels[prov.id] = [];
       }
-    }
+    }));
+    if (signal?.aborted || !modal.isConnected) return;
 
     modal.innerHTML = `
       <div class="modal-content card" style="max-width: 600px;">
@@ -391,6 +395,12 @@ async function showVibeFillForm(signal) {
               <option value="en">English</option>
             </select>
           </div>
+          <div class="form-group" id="vf-profile-group" style="display: none;">
+            <label for="vf-model-profile">저장된 모델 프로필 빠른 선택 (선택)</label>
+            <select id="vf-model-profile" class="input">
+              <option value="">직접 선택</option>
+            </select>
+          </div>
           <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
             <div class="form-group">
               <label for="vf-provider">Provider</label>
@@ -402,6 +412,10 @@ async function showVibeFillForm(signal) {
                 <option value="">Provider를 선택하세요</option>
               </select>
             </div>
+          </div>
+          <div id="vf-empty-shortcut" style="display: none; margin-bottom: 1rem;">
+            <span class="text-secondary" style="font-size: 0.8rem;">사용 가능한 활성 공급자가 없습니다.</span>
+            <button type="button" class="btn btn-sm" id="btn-vf-go-providers" style="margin-left: 6px;">공급자 설정으로 이동</button>
           </div>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary" id="vf-submit">캐릭터 생성</button>
@@ -425,18 +439,54 @@ async function showVibeFillForm(signal) {
       const option = document.createElement('option'); option.value = provider.id;
       option.textContent = `${provider.name} (${provider.provider_kind})`; provSelect.appendChild(option);
     }
+    if (providers.length === 0) {
+      document.getElementById('vf-empty-shortcut').style.display = 'block';
+      document.getElementById('btn-vf-go-providers').addEventListener('click', () => {
+        closeVibeFillForm();
+        document.dispatchEvent(new CustomEvent('chitchat:navigate-settings', { detail: { tab: 'providers' } }));
+      });
+    }
     const defaultProviderId = getState('defaultProviderId');
     if (defaultProviderId && providers.some(p => p.id === defaultProviderId)) {
       provSelect.value = defaultProviderId;
     }
 
     const modelSelect = document.getElementById('vf-model');
-    const updateModels = () => {
+    const updateModels = (preferredModelId = '') => {
       const models = providerModels[provSelect.value] || [];
       populateModelSelect(modelSelect, models);
+      if (preferredModelId) {
+        if (![...modelSelect.options].some(opt => opt.value === preferredModelId)) {
+          const opt = document.createElement('option');
+          opt.value = preferredModelId;
+          opt.textContent = preferredModelId;
+          modelSelect.prepend(opt);
+        }
+        modelSelect.value = preferredModelId;
+      }
     };
-    provSelect.addEventListener('change', updateModels);
+    provSelect.addEventListener('change', () => updateModels());
     if (providers.length > 0) updateModels();
+
+    const enabledProviderIds = new Set(providers.map(p => p.id));
+    const usableProfiles = (modelProfiles || []).filter(mp => enabledProviderIds.has(mp.provider_profile_id));
+    if (usableProfiles.length > 0) {
+      const profileGroup = document.getElementById('vf-profile-group');
+      const profileSelect = document.getElementById('vf-model-profile');
+      profileGroup.style.display = 'block';
+      for (const mp of usableProfiles) {
+        const opt = document.createElement('option');
+        opt.value = mp.id;
+        opt.textContent = `${mp.name} (${mp.model_id})`;
+        profileSelect.appendChild(opt);
+      }
+      profileSelect.addEventListener('change', () => {
+        const chosen = usableProfiles.find(mp => mp.id === profileSelect.value);
+        if (!chosen) return;
+        provSelect.value = chosen.provider_profile_id;
+        updateModels(chosen.model_id);
+      });
+    }
 
     document.getElementById('vibe-fill-form').addEventListener('submit', async (e) => {
       e.preventDefault();

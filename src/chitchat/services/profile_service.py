@@ -428,11 +428,22 @@ class ProfileService:
         )
         if capability is None:
             raise ValueError("모델 capability cache가 없습니다. 연결 테스트 후 모델을 다시 가져오세요.")
+        existing = self._repos.model_profiles.get_by_id(existing_id) if existing_id else None
+        # PROV-H04: 기존 프로필 수정(PUT)에서 동일 (provider_profile_id, model_id)가 캐시에 존재하면
+        # 24시간 TTL 만료만으로 파라미터 수정을 차단하지 않는다. (신규 생성·모델 변경은 TTL 유지)
+        is_same_cached_model_edit = (
+            existing is not None
+            and existing.provider_profile_id == provider_profile_id
+            and existing.model_id == model_id
+        )
         try:
             fetched_at = datetime.fromisoformat(capability.fetched_at.replace("Z", "+00:00"))
         except ValueError as exc:
             raise ValueError("모델 capability cache 시각이 유효하지 않습니다.") from exc
-        if (datetime.now(timezone.utc) - fetched_at.astimezone(timezone.utc)).total_seconds() > 86400:
+        if (
+            not is_same_cached_model_edit
+            and (datetime.now(timezone.utc) - fetched_at.astimezone(timezone.utc)).total_seconds() > 86400
+        ):
             raise ValueError("모델 capability cache가 만료됐습니다. 모델을 다시 가져오세요.")
         try:
             raw_settings = json.loads(settings_json)
@@ -446,7 +457,6 @@ class ProfileService:
         if capability.max_output_tokens is not None and settings.max_output_tokens > capability.max_output_tokens:
             raise ValueError("max_output_tokens가 model capability를 초과합니다.")
         now = datetime.now(timezone.utc).isoformat()
-        existing = self._repos.model_profiles.get_by_id(existing_id) if existing_id else None
         row = ModelProfileRow(
             id=existing_id or new_id("mp_"),
             name=name,
